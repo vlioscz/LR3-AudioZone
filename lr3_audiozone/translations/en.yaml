@@ -158,5 +158,6 @@ configuration:
       Optional. Internet-radio addresses (http://… or https://…) the add-on downloads
       continuously, logging every pause in the data of 2 s or more, slow delivery and every
       dropped connection. For comparing with a radio that keeps "waiting": if the stream drops here
-      at the same moment, it is the network or the server, not the radio. Each address
-      downloads about 1.4 GB a day at 128 kbps — empty the list once you are done.
+      at the same moment, it is the network or the server, not the radio. Nothing is stored: the
+      data is received and thrown away at once — but each address still moves about 1.4 GB
+      a day over the internet at 128 kbps, so empty the list once you are done.

@@ -1837,7 +1837,9 @@ class Controller:
             self.slim = SlimProtoServer(self.our_ip, self.port, buffer_kb=self.buffer_kb,
                                         on_connect=self.on_slim_connect,
                                         on_disconnect=self.on_slim_disconnect,
-                                        on_state=self.on_slim_state)
+                                        on_state=self.on_slim_state,
+                                        ports_file=os.path.join(DATA_DIR, "source_ports.json")
+                                        if os.path.isdir(DATA_DIR) else None)
             await self.slim.start()
             self.cli = LmsCliServer(self.slim, port=self.cli_port, username=self.cli_user,
                                     password=self.cli_pass, zone_names=self.zone_names,
@@ -1864,6 +1866,8 @@ class Controller:
                         self.update_rates(time.monotonic())
                     except Exception:
                         log.exception("steering the zone rates failed")
+                    if self.slim:
+                        self.slim.src_ports.touch()     # hourly sign of life (srcport.py)
                 else:
                     self.nag_if_muzzled()
                 try:
@@ -1880,6 +1884,8 @@ class Controller:
                 t.cancel()
             if self.rate_match:
                 self.save_rates()
+            if self.slim:
+                self.slim.src_ports.close()     # how long the radios go unwatched (srcport.py)
             await self.retire_sensors()
             await self.stop_zones()
 

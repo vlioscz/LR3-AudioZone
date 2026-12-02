@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.14
+
+- **The log now tells a radio that rebooted from one that only reconnected.** Both
+  connections a radio opens to the add-on (the audio zone and its control channel) are
+  logged with the radio's source port. A LARA numbers its connections from one counter that
+  starts again when it boots, so a port no higher than the last one seen from that radio
+  means it rebooted — the line says `the radio REBOOTED` — and a higher one means it only
+  reconnected, with how many connections it made in between and, after a dropout, how long
+  after the audio zone dropped. Useful when a radio that froze "comes back by itself". The
+  last port of each radio is kept in `/data/source_ports.json`, so restarting or updating
+  the add-on does not blind it; where the add-on cannot be sure — a radio only a few
+  connections from a fresh boot, or a long stretch when the add-on was not running — the
+  line says so instead of guessing. Nothing is sent to the radios; the add-on only reads
+  what each connection already carries.
+- **`stream_watch` no longer floods the log with an address that is down.** An address that
+  cannot be reached is reported every 10 minutes for the first hour, then once every
+  6 hours, and gets no hourly "0 MB" summary while it is down. One dead address had filled
+  a third of a Home Assistant log in three weeks, pushing everything else out.
+- **`stream_watch`: an address that answers but does not stream** — it hangs up at once
+  (a `.pls`/`.m3u` playlist, an "offline" page), or sends its header and then nothing —
+  used to log "connected again" on every attempt: 1 400 to 5 600 lines a day. It is now
+  treated like an address that is down, as above; "connected again" is said once a
+  connection really streams. A stream that has played before is no longer asked whether it
+  is a playlist when one reconnect is cut short.
+- The `stream_watch` description now says plainly that nothing is stored: the data is
+  thrown away as it arrives, the ~1.4 GB a day per address is network traffic.
+
 ## 0.5.13
 
 - **New diagnostic option `stream_watch`.** List internet-radio addresses (`http://…`) and

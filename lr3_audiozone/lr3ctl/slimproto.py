@@ -18,6 +18,8 @@ import re
 import struct
 import time
 
+from srcport import SourcePorts
+
 log = logging.getLogger("lr3.slim")
 
 SLIMPROTO_PORT = 3483
@@ -130,7 +132,8 @@ class Player:
 
 class SlimProtoServer:
     def __init__(self, our_ip: str, icecast_port: int = 8121, buffer_kb: int = 36,
-                 on_connect=None, on_disconnect=None, on_state=None):
+                 on_connect=None, on_disconnect=None, on_state=None,
+                 ports_file: str | None = None):
         self.our_ip = our_ip
         self.icecast_port = icecast_port
         # KB the player buffers before it starts. This IS the dominant latency in the chain,
@@ -143,6 +146,9 @@ class SlimProtoServer:
         self.on_state = on_state            # callback(Player, what: str) — for the LMS CLI
         self._server: asyncio.AbstractServer | None = None
         self._tasks: set[asyncio.Task] = set()   # strong refs to the per-player heartbeats
+        # Each radio's source ports, shared with the LMS CLI server: a port no higher than the
+        # last one seen from it means it rebooted (srcport.py). Log only, nothing is sent.
+        self.src_ports = SourcePorts(path=ports_file)
 
     async def start(self):
         self._server = await asyncio.start_server(self._handle, "0.0.0.0", SLIMPROTO_PORT)
@@ -166,6 +172,10 @@ class SlimProtoServer:
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         player: Player | None = None
         peer = writer.get_extra_info("peername")
+        # Judged at accept, like the CLI side, so that the two connections of one reconnect
+        # are compared in the order they arrived; the verdict waits for the HELO's log line.
+        ip, port = (peer or ("", 0))[:2]
+        port_note = self.src_ports.connected(ip, port, "SlimProto")
         try:
             while True:
                 # A live player answers our 5 s heartbeat with a STAT, so silence this long
@@ -177,7 +187,8 @@ class SlimProtoServer:
                 length = struct.unpack("!I", hdr[4:8])[0]
                 data = await reader.readexactly(length) if length else b""
                 if op == b"HELO":
-                    player = await self._on_helo(data, writer)
+                    player = await self._on_helo(data, writer, port_note)
+                    port_note = ""      # a second HELO on the same socket is not news
                 elif op == b"STAT":
                     if player:
                         self._on_stat(player, data)
@@ -202,9 +213,15 @@ class SlimProtoServer:
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         finally:
+            if player is None and port_note:
+                # A known radio that hung up before its HELO: the verdict on its port (a
+                # reboot, say) is in the books, and the next line will be judged against it.
+                log.info("LARA at %s:%s closed its audio-zone connection before saying HELO%s",
+                         ip, port, port_note)
             if player and self.players.get(player.mac) is player:
                 del self.players[player.mac]
                 log.info("LARA %s disconnected", player.mac)
+                self.src_ports.dropped(player.ip)
                 if self.on_disconnect:
                     try:
                         self.on_disconnect(player)
@@ -215,7 +232,8 @@ class SlimProtoServer:
             except Exception:
                 pass
 
-    async def _on_helo(self, data: bytes, writer: asyncio.StreamWriter) -> Player:
+    async def _on_helo(self, data: bytes, writer: asyncio.StreamWriter,
+                       port_note: str = "") -> Player:
         dev_id, _rev, mac = struct.unpack("BB6s", data[:8])
         mac_str = ":".join("%02x" % b for b in mac)
         # Capabilities are an ASCII "k=v,...,codec,codec" string whose byte offset varies by
@@ -235,7 +253,11 @@ class SlimProtoServer:
                 old.writer.close()
             except Exception:
                 pass
-        log.info("LARA connected: mac=%s dev=%d caps=%r", mac_str, dev_id, caps)
+        # The source port as well: whether it went down since the last connection is the
+        # only way the add-on can tell a radio that rebooted from one that just reconnected.
+        ip, port = (writer.get_extra_info("peername") or ("", 0))[:2]
+        log.info("LARA connected: mac=%s dev=%d caps=%r from %s:%s%s", mac_str, dev_id, caps,
+                 ip, port, port_note or self.src_ports.confirm(ip, port))
         # Setup handshake that makes the player ready to emit audio.
         await self._send(player, b"vers", b"7.9")
         await self._send(player, b"setd", bytes([0xFE]))

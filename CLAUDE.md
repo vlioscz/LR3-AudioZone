@@ -37,7 +37,8 @@ stable stream + Spotify Connect. This repo owns everything about **driving LARA 
 - ✅ **In daily production use since 0.3.x** at three installations, two of them with three
   radios. Everything below ("what has not run on hardware") is long since obsolete: the whole
   Spotify-driven loop, multi-radio, groups and the idle→off machine all run in the field.
-- **Current version 0.5.13** (`stream_watch` diagnostic; 0.5.12 no leaked-password defaults;
+- **Current version 0.5.14** (source port + reboot verdict on every connect line, `stream_watch`
+  quiet about a dead address; 0.5.13 `stream_watch` diagnostic; 0.5.12 no leaked-password defaults;
   0.5.11 groups of one/all/overlapping radios; 0.5.10 a zone starts only on `playing`; 0.5.9 rate_match clean-up; 0.5.8 added
   `sensor.lr3_audiozone`).
 - **Passwords (0.5.12).** The Supervisor's `app_pwned` check (daily) hashes every `password`
@@ -53,7 +54,8 @@ stable stream + Spotify Connect. This repo owns everything about **driving LARA 
   ±5 B/s, radio buffer 108–110 KB for hours, a 2 h 41 min session with no dropout, one push
   per room change). 0.5.1 makes the HA sensors actually appear (s6 token, see that section).
   0.5.2 fixed the pacer losing ~0.4 % to its rate changes (the "+600 ppm" puzzle).
-  Sensors confirmed in the field on 0.5.1. Still open: the **KP2 freeze** at site 5.
+  Sensors confirmed in the field on 0.5.1. Single-unit freezes are a site matter
+  (see "Unit freezes" below), not an open add-on issue.
 
 ## Repo layout
 
@@ -135,33 +137,51 @@ A LARA that dials in on :3483 is **added to the inventory even if the scan never
   customer radios froze (see below). 61695 is also the **only** authenticated path we use
   (`lara_username`/`lara_password`); discovery, SlimProto and the CLI are unauthenticated.
 
-## The freezes (2026-08, unresolved)
+## Unit freezes — a site matter until proven otherwise
 
-At a 3-radio site two LARAs locked up so hard they needed the mains pulled — **buttons dead,
-web UI dead, invisible on every port**, one stuck on the station list and one in the audio
-zone. Never happened in the year before the add-on, during which the **audio-zone function was
-switched off**, i.e. the radio's SlimProto client had never run at all. The mechanism is **not
-identified**. What the evidence does say, from a 1539-line log:
+Since the add-on drives them, individual LARAs at one site have wedged hard enough to need a
+power cycle (from 2026-08). **Per-unit faults are investigated by that site's own session**
+(private site folder, outside this repo) and are not tracked here. The add-on gets involved
+only once a fault is **confirmed on several units and the add-on can fix it**; a fault of one
+unit goes to ELKO as a ticket from the site. The firmware analysis may explain the mechanism.
 
-- **Not our socket handling.** One radio held exactly one CLI and one SlimProto socket for 8.5
-  days and stayed healthy; every stale socket in the record was reaped.
-- **Not the 0.3.4 flap fix or anything in it.** Freeze #1 predates 0.3.4; freeze #2 happened
-  **under 0.3.5** with both fixes live. `recover_if_stalled` has never fired.
-- **Not 61695 failing.** Zero failed transactions in 82 parks.
-- **A runaway on the radio itself**: before freeze #1 that unit burned ~640 outbound source
-  ports in two hours (49250 → 49893) against ~50 in the preceding six days. It ends with a
-  device that completes a handshake and instantly drops it — the classic out-of-sockets
-  endgame. Whatever starts that is upstream of what we can see.
-- In both deaths the radio **closed its SlimProto socket** while leaving the **CLI socket
-  ESTABLISHED**. One task went away and the box then wedged — not a clean whole-stack crash.
-
-**Third freeze, 2026-09-23, timed exactly** (the 0.3.6 silence reaper is what caught it):
-Obývák reported `STMu` at 19:43:57 UTC and **never sent another STAT**. One second later
-`recover_if_stalled` pushed it a fresh `strm-s`; at 19:45:27 the 90 s reaper declared the
-session dead. The unit stayed dead for **38 hours**, black display, until its mains lead was
-pulled. Unproven as cause — 52 other underruns that month recovered through that same re-push —
-but since 0.3.8 the re-push requires a **STAT after the underrun**, so a radio whose last word
-was "I stopped" is never pushed again (`Player.stat_seq` vs `Controller._stall_seq`).
+What the add-on took from them, and keeps:
+- The radios had run a year without a freeze with **"Audio zone function" off**, i.e. with
+  their SlimProto client never running. "It worked before" is no evidence about our traffic.
+- A wedging unit has been seen burning outbound source ports (~640 in two hours) and closing
+  its SlimProto socket while its CLI socket stays ESTABLISHED — one task dies, the box wedges.
+- So: **never answer it with retries, shorter cooldowns or more recovery**, and do not write
+  to :61695 (`park_on_zone_off` is off by default since 0.3.6). Since 0.3.8 a radio whose last
+  word was STMu is not pushed again until it sends another STAT (`Player.stat_seq` vs
+  `Controller._stall_seq`). Since 0.4.2 every session drop is followed by a liveness probe on
+  :80 and :61695, so the log itself says whether the unit was still alive.
+- Since 0.5.14 the log also says whether a radio that came back **rebooted or only
+  reconnected** (`srcport.py`, asked for by the firmware analysis, 2026-12-02). Its TCP stack
+  takes every source port from one counter that restarts at 49153 on boot and only climbs
+  (wraps at 65535), so both connect lines — `LARA connected: … from <ip>:<port> — …` and
+  `CLI client connected: (<ip>, <port>) — …` — compare the port with the highest one seen
+  from that IP on either server: **lower or equal** = `the radio REBOOTED` (one boot never
+  repeats a port: 10-24 and 10-26 at site 5 came back on the 49153 they already had),
+  higher = `no reboot`, with the ports used in between and, for that outage only, the time
+  since the SlimProto session dropped. Details that four review rounds forced, keep them:
+  - Both servers judge at **accept** (the HELO line only prints it; a known radio that
+    closes before HELO gets its own `closed … before saying HELO` line). A port ≤ 8 below
+    one accepted ≤ 10 s earlier *by this process*, on **monotonic** time, is the two
+    connections of one reconnect out of order (HA Green has no RTC; its wall clock starts
+    behind after a power cut and NTP steps it).
+  - Only an IP that said **HELO** is a radio (`confirm()`); a scanner touching :3483 is not.
+  - The highest port per radio is kept in `/data/source_ports.json` with `alive`, the last
+    sign of life of the process (every save, `close()` at shutdown, `touch()` hourly from the
+    loop — so a crash or power cut costs at most an hour). Site 5's log: 25 add-on restarts
+    in two months, one while a radio was down — without the file that reboot was invisible.
+    The time the add-on was not running (`alive` → this process's start, NOT → now: round 3
+    caught that; the start is worked out on corrected time, `now − (mono − start_mono)`, round 4)
+    is not watched: a higher port then says a reboot could hide if the radio
+    could have burnt that many (100/h assumed), and a lower one may be a wrap; within 8
+    connections of a fresh boot "no reboot" says it cannot be ruled out.
+  - Replaying site 5's log (scratchpad harness, not in the repo) called all 15 known
+    reboots right and showed both kinds of "came back after ~29 min": 10-03 a reboot, 11-11
+    not (+452 ports in 16 days). Read-only; no new log lines in normal operation.
 
 ## ⚠️ The underruns are a constant source-clock deficit, ~1640 ppm (2026-09-30)
 
@@ -222,41 +242,7 @@ Consequences, and they matter:
   of sessions, never higher. So above ~2.6 s the setting does nothing at all; the docs said
   "only makes you wait longer" in 0.4.9 and that was wrong too. Corrected in 0.5.0.
 
-## Site 5 freeze statistics, 2026-08-13 → 2026-10-04 (one log, 7327 lines)
-
-Counted by SlimProto session drops and by CLI source ports restarting near 49152, which only
-happens when a unit reboots:
-
-| radio | session drops | power cycles |
-|---|---|---|
-| **KP2 / koup. patro (00:0a:59:f2:2c:3c)** | **20** | **4** |
-| Obývák (2c:6a:6f:10:3a:ce) | 4 | 2 |
-| koupelna dole (2c:6a:6f:10:3a:c6) | **1** | **0** |
-
-(Three further all-three-at-once reboots on 08-16 and 08-21 are site-wide power events, not
-freezes.) KP2 is the outlier on every measure, and it is also the only unit of the older
-hardware generation — OUI `00:0a:59` against `2c:6a:6f` for the other two.
-
-**The 2026-10-03 freeze, exactly:**
-
-```
-06:01:41  LARA 00:0a:59:f2:2c:3c reports volume=50
-06:01:42  CLI command from 00:0a:59:f2:2c:3c: stop
-06:01:42  CLI stop ... while its zone is off — recorded, nothing to do
-06:02:01  LARA 00:0a:59:f2:2c:3c disconnected
-06:30:36  LARA connected (CLI source port 49153 → it was power-cycled)
-```
-
-The add-on **sent it nothing** in that window — no push, no park, no recovery; it had not played
-since 09-30 and only the 5 s `strm-t` heartbeat was going out. The same
-`reports volume` → `stop` → session drops shape appears on 09-30, 10-01 and twice on 10-02, so
-it is the radio being *used* (someone changing source or volume on the unit), after which its
-audio-zone session ends — normally harmless, occasionally fatal.
-
-So the freeze is **not** caused by anything we send during playback, which rules out the whole
-family of theories built around pushes, parks and recovery. 0.4.2 adds the measurement that was
-missing: a liveness probe on :80 and :61695 after every session drop, so the log itself says
-whether the unit was still alive.
+## Add-on behaviour fixed from field logs (0.5.4 → 0.5.13)
 
 **2026-10-10 20:41 local (18:41 UTC) — NOT a freeze, and the add-on's own doing.** Customer:
 "the radio switches off while I'm listening to radio" (its own stations, not Spotify). The log
@@ -342,6 +328,18 @@ servers started (now `check_url` + try/except — a diagnostic must never take t
 server down), playlist URLs that hang up at once are backed off. ⚠️ Docker Desktop on the dev
 PC proxies port-80 HTTP: every stream answers 400 inside the test container — test it on the
 host, not in the image. ~1.4 GB/day per URL at 128 kbps.
+Since 0.5.14 an address that stays unreachable is re-warned every 10 min for the
+first hour, then only every 6 h (`FAIL_NOTE_SLOWDOWN`/`FAIL_NOTE_LATER`), and gets no hourly
+"0 MB" summary while it is down — one dead address (301 → https) had filled 31 % of a
+10 000-line HA log in 24 days at site 5; now ~100 lines (test 9 in `test_streamwatch.py`).
+An address that answers and hangs up at once (playlist, "offline" page) counts as down the
+same way (test 10: 13 lines a day), and so does one that sends its header and then nothing
+(test 11): until 0.5.14 each attempt logged "connected again" — 1 400 to 5 600 lines a day,
+found in review. The outage now ends only when a connection still delivers data after
+`SHORT_LIVED` (`self.fed`, `established()`); while down, the per-connection "no data" and
+"slow" lines stay quiet. Test 7 sends its "full rate" 1.5× over and keeps the stream
+flowing past the watcher's close: at exactly the rate, or with the data ending inside the
+last window, a busy Windows box read a second slow stretch (flaky since 0.5.13).
 
 **The radios' rate is per session, not per radio** (site 5, same log): KP2 settled at −3250
 on 10-11 and at −1350 on 10-12, both with a steady 109 KB buffer; Obývák −3250 on 10-13. The
@@ -832,6 +830,30 @@ Enable **"Audio zone function"** and set the slim-server IP = HA. Two ways:
   title/playlist …`, plus `play`/`stop`/`pause`/`button` mapped back onto the zone actions.
   Unknown verbs are echoed unchanged and logged once — a real device teaches us the rest.
 
+### Device facts learned in the field (2026-10/11) — general to the LARA
+
+- **Station "File name" goes in WITHOUT a leading slash** — the radio prepends "/" itself.
+  `/x.mp3` makes it request `GET //x.mp3`, which Icecast 2.4.4 (play.cz) drops at once while
+  rozhlas.stream tolerates it, so the mistake only shows on some servers.
+- **A stalled station is never re-dialled.** When the server stops sending but keeps the
+  connection open, the LARA shows "ČEKÁM…" for ever; Play restarts it at once.
+- **rozhlas.stream (82.99.175.139–142, ČRo/BlueTone) silently freezes long-lived
+  connections** — 17 in 73 h across its four IPs (sometimes two IPs in the same second),
+  74 in a later 18.6 days; a reconnect is always instant. `http://icecast8.play.cz/cro1-128.mp3`
+  (82.99.175.137, Icecast 2.4.4, same operator) had none. No other official Radiožurnál MP3
+  source exists.
+- **Network Watchdog** in the LAN settings: checkbox, Period 30 s, Count 3 (≈ 90 s); what it
+  checks is undocumented (gateway ping is a guess). Saving LAN settings restarts the radio.
+- **No soft restart outside the web UI** — none in SlimProto, the LMS CLI or the 61695
+  commands we know. A wedged radio means a power cycle (a managed PoE switch can do it remotely).
+- **The third-party integration `elkoep_lara`** (github.com/exKAjFASH/media_player.elkoep_lara,
+  lib 0.2.1) opens a fresh TCP connection to :61695 on every 10 s poll (~8 600/day/radio),
+  its `init()` switches the source to RADIO (pulls a radio out of the audio zone) and
+  `pause()` sends STOP. Ask whether a site runs it before reading a freeze log.
+- **HA's options form can save stale values** (site 5: `stream_watch` URLs reverted to
+  `….mp` twice, 404 in the log); the add-on never writes its options. Fix: ⋮ → Edit in YAML,
+  save, reload the page.
+
 ## Phase — on-device validation
 
 **Done (2026-07-27, against the real LARA):** CLI connection confirmed; `strm-s` parameters found
@@ -860,6 +882,9 @@ minutes later. The flap is fixed; the underruns are not yet explained.
 ## Build / dev conventions
 
 - HA keeps saved options across updates → new config.yaml defaults don't auto-apply.
+- Git Bash (MSYS) on the dev PC rewrites any argument starting with `/` for native Windows
+  programs (`python … /cro1-128.mp3` arrives as a Windows path). Keep such paths inside the
+  script text, not in argv.
 - Line endings: `.gitattributes` forces **LF** (Linux container). `*.png` binary.
 - Commit only when the user asks; end commit messages with `Co-Authored-By: Claude Opus 4.8`.
   main is the release branch the add-on installs from; push there directly.

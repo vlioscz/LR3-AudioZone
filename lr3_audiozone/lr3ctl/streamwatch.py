@@ -38,7 +38,11 @@ DEFAULT_KBPS = 128     # when the server does not say (icy-br)
 SHORT_LIVED = 10.0     # a connection that ends sooner than this counts as a failed one
 SUMMARY_EVERY = 3600.0  # "still fine" once an hour, so silence in the log means silence
 BACKOFF = (1, 2, 5, 10, 30, 60)  # seconds between attempts while a stream cannot be reached
-FAIL_NOTE_EVERY = 600.0          # while it stays unreachable, say so this often, not every try
+FAIL_NOTE_EVERY = 600.0          # while it stays unreachable, say so this often, not every try,
+FAIL_NOTE_SLOWDOWN = 3600.0      # ...for the first hour, and after that only every
+FAIL_NOTE_LATER = 6 * 3600.0     # FAIL_NOTE_LATER. Site 5, 2026-11: an address that answered
+                                 # 301 → https for 24 days was re-warned every 10 min, and with
+                                 # its "0 MB" summaries it filled 31 % of the 10 000 lines HA shows.
 REDIRECTS = {"301", "302", "303", "307", "308"}
 
 
@@ -70,8 +74,11 @@ class StreamWatch(threading.Thread):
         self.label = f"{self.host}{p.path or '/'}"
         self.peer = ""
         self.kbps = DEFAULT_KBPS
+        self.failing_since: float | None = None   # unreachable since (None = reachable)
         self.summary_at = time.monotonic() + SUMMARY_EVERY
         # since the last summary
+        self.streamed = False   # a connection that really streamed (not answer-and-hang-up)
+        self.fed = False        # the current/last connection delivered data after SHORT_LIVED
         self.bytes = 0
         self.gaps = 0
         self.longest = 0.0
@@ -126,12 +133,17 @@ class StreamWatch(threading.Thread):
     def maybe_summary(self):
         if time.monotonic() >= self.summary_at:
             self.summary_at = time.monotonic() + SUMMARY_EVERY
+            if self.failing_since is not None and not self.streamed:
+                # Unreachable, or answering and hanging up at once (a playlist address), the
+                # whole hour: the "still cannot connect" note says it.
+                return
             self.summary()
 
     def listen(self, sock: socket.socket, first: bytes) -> str:
         """Read until the stream ends, stalls for GIVE_UP or we are stopped. Returns why it ended."""
         start = last = window_at = time.monotonic()
         window = len(first)
+        self.fed = False        # data still arriving after SHORT_LIVED: a real connection
         gap_said = slow_said = False
         rate = self.kbps * 125          # bytes per second the stream plays at
         while not self.stop.is_set():
@@ -142,8 +154,9 @@ class StreamWatch(threading.Thread):
                 quiet = time.monotonic() - last
                 if quiet >= GAP and not gap_said:
                     gap_said = True
-                    log.info("stream watch %s: no data for %.0f s (%.0f s into the connection)",
-                             self.label, quiet, last - start)
+                    if self.failing_since is None:   # if down, the thinned note covers it
+                        log.info("stream watch %s: no data for %.0f s (%.0f s into the "
+                                 "connection)", self.label, quiet, last - start)
                 if quiet >= GIVE_UP:
                     self.note_gap(quiet)
                     return f"no data for {quiet:.0f} s — reconnecting"
@@ -156,11 +169,18 @@ class StreamWatch(threading.Thread):
                     if now - last >= GAP:
                         self.note_gap(now - last)
                     return f"the server closed the connection after {now - start:.0f} s"
+                if now - start >= SHORT_LIVED:
+                    # First, so that a pause on the very chunk that proves the connection
+                    # real is reported below (it is no longer "down" by then).
+                    self.fed = True
+                    if self.failing_since is not None or not self.streamed:
+                        self.established(start)
                 quiet = now - last
                 if quiet >= GAP:
                     self.note_gap(quiet)
-                    log.info("stream watch %s: data again after a %.1f s pause", self.label,
-                             quiet)
+                    if self.failing_since is None:   # if down, the thinned note covers it
+                        log.info("stream watch %s: data again after a %.1f s pause",
+                                 self.label, quiet)
                 gap_said = False
                 last = now
                 window += len(data)
@@ -170,14 +190,17 @@ class StreamWatch(threading.Thread):
                 # The first window holds the server's burst; a pause is already reported above.
                 if share < SLOW and window_at > start and not gap_said:
                     if not slow_said:
-                        slow_said = True
+                        slow_said = "quiet"
                         self.slow += 1
-                        log.info("stream watch %s: only %.0f %% of the stream's %d kbps "
-                                 "arrived in the last %.0f s", self.label, share * 100,
-                                 self.kbps, now - window_at)
+                        if self.failing_since is None:   # if down, the thinned note covers it
+                            slow_said = "said"
+                            log.info("stream watch %s: only %.0f %% of the stream's %d kbps "
+                                     "arrived in the last %.0f s", self.label, share * 100,
+                                     self.kbps, now - window_at)
                 elif share >= SLOW and slow_said:
+                    if slow_said == "said":     # no "back to full rate" for an unsaid slow
+                        log.info("stream watch %s: back to full rate", self.label)
                     slow_said = False
-                    log.info("stream watch %s: back to full rate", self.label)
                 window_at, window = now, 0
         return ""
 
@@ -191,10 +214,10 @@ class StreamWatch(threading.Thread):
                 self.failed(e, fails, failing_since, fail_said)
                 fails, failing_since, fail_said = self._fail_state
                 continue
-            if failing_since is not None:
-                log.info("stream watch %s: connected again (%s) after %.0f s without it",
-                         self.label, self.peer, time.monotonic() - failing_since)
-            elif not ok_once:
+            # Not "connected again" yet: an address that answers and hangs up at once does that
+            # on every attempt, and announcing each one was ~1 400 lines a day (found in the
+            # 0.5.14 review). The outage ends when a connection outlives SHORT_LIVED.
+            if failing_since is None and not ok_once:
                 log.info("stream watch %s: connected to %s (%s, %d kbps)", self.label,
                          self.peer, "https" if self.tls else "http", self.kbps)
             began = time.monotonic()
@@ -206,12 +229,15 @@ class StreamWatch(threading.Thread):
             if not why:                 # stopped
                 break
             self.drops += 1
-            if time.monotonic() - began < SHORT_LIVED:
-                # Answered and hung up at once: a playlist address (.pls/.m3u) or an "offline"
-                # page. Treat it like a failed connect — backed off, said once in a while.
-                self.failed(ConnectionError(f"{why}; is this a playlist (.pls/.m3u) rather "
-                                            f"than the stream itself?"),
-                            fails, failing_since, fail_said)
+            if time.monotonic() - began < SHORT_LIVED or not self.fed:
+                # Answered and hung up at once (a playlist address .pls/.m3u, an "offline"
+                # page), or answered and then sent nothing worth the name (a server that hangs
+                # after its header): treat it like a failed connect — backed off, said once in
+                # a while. Until 0.5.14 the second kind counted as a recovery every ~31 s,
+                # ~5 600 lines a day (found in the 0.5.14 review).
+                hint = ("; is this a playlist (.pls/.m3u) rather than the stream itself?"
+                        if not ok_once and time.monotonic() - began < SHORT_LIVED else "")
+                self.failed(ConnectionError(f"{why}{hint}"), fails, failing_since, fail_said)
                 fails, failing_since, fail_said = self._fail_state
                 continue
             ok_once = True
@@ -222,15 +248,28 @@ class StreamWatch(threading.Thread):
         self.summary()
         log.info("stream watch %s: stopped", self.label)
 
+    def established(self, began: float):
+        """This connection is a real one (it outlived SHORT_LIVED): an outage, if any, is over."""
+        if self.failing_since is not None:
+            log.info("stream watch %s: connected again (%s) after %.0f s without it",
+                     self.label, self.peer, began - self.failing_since)
+            self.failing_since = None
+        self.streamed = True
+
     def failed(self, e: Exception, fails: int, failing_since, fail_said: float):
         now = time.monotonic()
         if failing_since is None:
             failing_since, fail_said = now, now
             log.warning("stream watch %s: cannot connect (%s) — trying again", self.label, e)
-        elif now - fail_said >= FAIL_NOTE_EVERY:
+        elif now - fail_said >= (FAIL_NOTE_EVERY if fail_said - failing_since < FAIL_NOTE_SLOWDOWN
+                                 else FAIL_NOTE_LATER):
             fail_said = now
-            log.warning("stream watch %s: still cannot connect after %.0f min (%s)",
-                        self.label, (now - failing_since) / 60, e)
+            down = now - failing_since
+            log.warning("stream watch %s: still cannot connect after %s (%s)%s", self.label,
+                        f"{down / 60:.0f} min" if down < 7200 else f"{down / 3600:.0f} h", e,
+                        "" if down < FAIL_NOTE_SLOWDOWN else
+                        f" — repeated only every {FAIL_NOTE_LATER / 3600:.0f} h while it lasts")
+        self.failing_since = failing_since
         self._fail_state = (fails + 1, failing_since, fail_said)
         self.maybe_summary()
         self.stop.wait(BACKOFF[min(fails, len(BACKOFF) - 1)])
@@ -242,6 +281,7 @@ class StreamWatch(threading.Thread):
                  f" (longest {self.longest:.1f} s)" if self.gaps else "", self.slow, self.drops)
         self.bytes = self.gaps = self.drops = self.slow = 0
         self.longest = 0.0
+        self.streamed = False
 
 
 class Watchers:

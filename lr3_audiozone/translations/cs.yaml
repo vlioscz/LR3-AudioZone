@@ -157,5 +157,6 @@ configuration:
       Nepovinné. Adresy internetových rádií (http://… nebo https://…), které má addon
       nepřetržitě stahovat a do logu zapsat každou pauzu v datech od 2 s, pomalé doručování
       a každé přerušené spojení. Slouží k porovnání s rádiem, které „čeká“: když stream ve stejnou chvíli
-      vypadne i tady, je to síť nebo server, ne rádio. Každá adresa stahuje při 128 kbit/s
-      asi 1,4 GB denně, po skončení zkoumání seznam vyprázdni.
+      vypadne i tady, je to síť nebo server, ne rádio. Nic se neukládá, data se jen
+      přenesou a hned zahodí — každá adresa ale při 128 kbit/s přenese asi 1,4 GB denně,
+      po skončení zkoumání seznam vyprázdni.

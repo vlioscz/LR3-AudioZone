@@ -92,8 +92,11 @@ class LmsCliServer:
     # --- connection handling ---------------------------------------------------
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
-        host = (peer or ("", 0))[0]
-        log.info("CLI client connected: %s", peer)
+        host, port = (peer or ("", 0))[:2]
+        # The port is the radio's reboot detector, shared with SlimProto (srcport.py).
+        ports = getattr(self.slim, "src_ports", None)
+        log.info("CLI client connected: %s%s", peer,
+                 ports.connected(host, port, "CLI") if ports is not None else "")
         self._session_start[id(writer)] = time.monotonic()
         # This firmware opens a fresh CLI connection on every reconnect and never closes the
         # one it walked away from, so both ends keep an ESTABLISHED socket for a session that
