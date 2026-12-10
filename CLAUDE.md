@@ -37,8 +37,9 @@ stable stream + Spotify Connect. This repo owns everything about **driving LARA 
 - ✅ **In daily production use since 0.3.x** at three installations, two of them with three
   radios. Everything below ("what has not run on hardware") is long since obsolete: the whole
   Spotify-driven loop, multi-radio, groups and the idle→off machine all run in the field.
-- **Current version 0.5.14** (source port + reboot verdict on every connect line, `stream_watch`
-  quiet about a dead address; 0.5.13 `stream_watch` diagnostic; 0.5.12 no leaked-password defaults;
+- **Current version 0.5.15** (radio health: probe on :80 only, the kernel's TCP state of a
+  failing radio in the log, drop/reboot counters on the sensors; 0.5.14 source port + reboot
+  verdict on every connect line, `stream_watch` quiet about a dead address; 0.5.13 `stream_watch` diagnostic; 0.5.12 no leaked-password defaults;
   0.5.11 groups of one/all/overlapping radios; 0.5.10 a zone starts only on `playing`; 0.5.9 rate_match clean-up; 0.5.8 added
   `sensor.lr3_audiozone`).
 - **Passwords (0.5.12).** The Supervisor's `app_pwned` check (daily) hashes every `password`
@@ -77,6 +78,9 @@ lr3_audiozone/
                      -> Icecast SOURCE. The clock of the zone. (Liquidsoap only with it off.)
     slimproto.py     SlimProto server :3483 — strm/aude/audg, STAT parsing
     lmscli.py        LMS CLI server :9595 — the LARA's control/display channel
+    srcport.py       source port per radio -> "rebooted or only reconnected" (0.5.14)
+    tcpinfo.py       Linux TCP_INFO of a radio's connection, read not sent (0.5.15)
+    streamwatch.py   stream_watch diagnostic: download stations from HA, log pauses (0.5.13)
     discovery.py     UDP broadcast + the TCP /24 sweep that actually finds them
     elkoproto.py     ELKO 61695 protocol (obfuscation, builders, parsers)
     laradev.py       one LARA over 61695 — `park_on_radio()` on zone-off
@@ -153,8 +157,21 @@ What the add-on took from them, and keeps:
 - So: **never answer it with retries, shorter cooldowns or more recovery**, and do not write
   to :61695 (`park_on_zone_off` is off by default since 0.3.6). Since 0.3.8 a radio whose last
   word was STMu is not pushed again until it sends another STAT (`Player.stat_seq` vs
-  `Controller._stall_seq`). Since 0.4.2 every session drop is followed by a liveness probe on
-  :80 and :61695, so the log itself says whether the unit was still alive.
+  `Controller._stall_seq`). Since 0.4.2 every session drop is followed by a liveness probe
+  (5/30/120 s), so the log itself says whether the unit was still alive — since 0.5.15 on :80
+  only: in 40 probes at site 5 :61695 never once answered differently. What still touches
+  :61695: the discovery sweep once per add-on start, and `park_on_zone_off` if someone turns
+  it on.
+- Since 0.5.15 the log says **whether a failing radio still acknowledges at TCP level**
+  (`tcpinfo.py`, Linux TCP_INFO, read from the kernel, nothing sent): on the "disconnected"
+  line when the radio ends the session itself (every ~29-minute outage at site 5 began that
+  way, never with our 90 s reaper), on the reaper's line, and on each liveness probe for the
+  radio's still-open CLI connection. "its network stack is not answering" (our segments
+  unacknowledged and retransmitted) vs "still acknowledges, but the task … has gone quiet".
+  And each `sensor.lr3_lara_*` carries `drops`, `reboots`, `last_drop`, `last_reboot`,
+  `counted_since` (`/data/radio_events.json`) — the recorder keeps their history when the
+  HA log has rolled over. Reboots counted are srcport.py's REBOOTED verdicts, which include
+  breakers and saved settings, not only crashes.
 - Since 0.5.14 the log also says whether a radio that came back **rebooted or only
   reconnected** (`srcport.py`, asked for by the firmware analysis, 2026-12-02). Its TCP stack
   takes every source port from one counter that restarts at 49153 on boot and only climbs
@@ -844,6 +861,24 @@ Enable **"Audio zone function"** and set the slim-server IP = HA. Two ways:
   source exists.
 - **Network Watchdog** in the LAN settings: checkbox, Period 30 s, Count 3 (≈ 90 s); what it
   checks is undocumented (gateway ping is a guess). Saving LAN settings restarts the radio.
+- **Two decoder clocks (global site-5 analysis, 2026-12-09, firmware read + field).** Playing
+  its own stations the LARA regulates the VS10xx clock by how full its 128 KB ring is (it
+  settles around 65–69 %), so it follows whatever rate the server delivers within roughly
+  −13 000…+6 500 ppm — a relay that keeps the ring full drives it to +8 200 ppm. In the audio
+  zone (SlimProto) that regulator does **not** run: the clock is fixed, which is exactly why
+  we measured +1 640 ppm at 44.1 kHz and −3 250 ppm at 48 kHz regardless of fill, and why
+  the zone needs `rate_match`. A full ring does not overwrite unread data (the TCP receive
+  path refuses what does not fit).
+- **The ~29-minute return is most likely lwIP giving up a stuck connection (~60 %).** The
+  firmware's lwIP 1.4 runs with stock constants (12 retransmissions, 20 ms slow timer,
+  initial RTO 3 s): a connection with one RTT sample is aborted after 767 × ~113 ticks ×
+  20 ms ≈ 28:53–29:24 — the observed 1 715–1 774 s. Its error callbacks only clear flags (no
+  reset), which explains returns without a reboot. Meanwhile the radio closes SlimProto by
+  itself within ~20 s and burns a source port every ~5 s on CLI reconnect attempts that never
+  reach us (its receive path is deaf), while its old CLI connection stays open on our side —
+  which is the socket the probe's TCP_INFO reads. Nothing in this calls for more traffic from
+  us; the 0.5.15 TCP_INFO lines are how to confirm it. After a reset the kernel keeps nothing,
+  so the "disconnected" line then shows the snapshot taken at our last heartbeat.
 - **No soft restart outside the web UI** — none in SlimProto, the LMS CLI or the 61695
   commands we know. A wedged radio means a power cycle (a managed PoE switch can do it remotely).
 - **The third-party integration `elkoep_lara`** (github.com/exKAjFASH/media_player.elkoep_lara,

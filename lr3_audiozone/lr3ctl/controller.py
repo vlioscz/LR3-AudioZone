@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import discovery  # noqa: E402
 import laradev  # noqa: E402
 import streamwatch  # noqa: E402
+import tcpinfo  # noqa: E402
 from lmscli import DEFAULT_CLI_PORT, LmsCliServer  # noqa: E402
 from slimproto import SlimProtoServer  # noqa: E402
 from logtime import container_env, setup_logging  # noqa: E402
@@ -109,11 +110,15 @@ CLOCK_SKEW_NOTE = 300.0
 # `recover_if_stalled` disabled, because that waits for a STAT after the stall. Say so.
 STAT_SILENCE = 120.0
 # When a radio drops its SlimProto session we go and ask whether the unit is still alive at
-# all. Three TCP handshakes per port, spread over two minutes, then we stop — a wedged radio
-# costs nothing to probe and a healthy one must not be hammered.
+# all. Three TCP handshakes on its web port, spread over two minutes, then we stop — a wedged
+# radio costs nothing to probe and a healthy one must not be hammered. Until 0.5.15 :61695 was
+# probed as well; in two and a half months at one site (40 probes) it never once answered
+# differently from :80, and the project writes nothing to :61695 — so it is no longer touched.
 LIVENESS_PROBES = (5.0, 30.0, 120.0)   # seconds after the drop
 WEB_PORT = 80
-ELKO_PORT = 61695
+# Per-radio drop/reboot counters, kept across restarts and shown on its sensor: the HA log
+# rolls over in days, the sensor's history stays in Home Assistant's recorder.
+RADIO_EVENTS_FILE = "radio_events.json"
 # How often to repeat the warning that control_mode=off is swallowing playback.
 MUZZLE_NAG_EVERY = 600.0
 
@@ -401,6 +406,9 @@ class Controller:
         self._source_from: dict[str, tuple] = {}   # mount -> (bytes read, when) at steady start
         self._mount_pushed_at: dict[str, float] = {}  # mount -> when a radio last joined it
         self._probes: set[asyncio.Task] = set()    # liveness probes in flight
+        self._events_save_failed = False
+        self._reboot_pending: set[str] = set()   # reboots of radios not yet in the inventory
+        self.radio_events = self.load_radio_events()   # drop/reboot counters per radio
         self._backlog_warned = False
         self._stat_seen: dict[str, tuple] = {}     # mac -> (stat_seq, when it last moved)
         self._blind: set[str] = set()              # macs we have already complained about
@@ -1111,6 +1119,9 @@ class Controller:
                      "one; for now it follows %r)",
                      self.zones[-1].name if self.zones else "?")
         self._warned_offline.discard(player.mac)
+        if player.ip in self._reboot_pending:
+            self._reboot_pending.discard(player.ip)
+            self.count_event(player.mac, "reboot")
         self.target.pop(player.mac, None)
         if self._loop:
             self._loop.create_task(self.tick())
@@ -1124,8 +1135,10 @@ class Controller:
         a radio that answers nothing has lost everything, and those point at different causes.
         Asking the customer to check has failed three times, so the add-on checks itself.
 
-        Read-only: a TCP handshake on :80 and :61695, closed immediately, three times over two
-        minutes. That is nine connections against a device we otherwise heartbeat every 5 s.
+        Read-only: a TCP handshake on :80, closed immediately, three times over two minutes —
+        against a device we otherwise heartbeat every 5 s. Each line also says what the kernel
+        knows about the radio's CLI connection, which normally stays open through such a drop
+        (tcpinfo.py: does it still acknowledge? — read, nothing sent).
         """
         if not ip:
             return
@@ -1136,19 +1149,75 @@ class Controller:
             if self.slim and mac in self.slim.players:
                 log.info("LARA %s is back on SlimProto — liveness probe stopped", mac)
                 return
-            web, ctl = await asyncio.gather(
-                asyncio.to_thread(discovery.port_open, ip, WEB_PORT),
-                asyncio.to_thread(discovery.port_open, ip, ELKO_PORT),
-            )
-            if web or ctl:
+            web = await asyncio.to_thread(discovery.port_open, ip, WEB_PORT)
+            ti = tcpinfo.describe(tcpinfo.read(self.cli_socket(ip)))
+            tail = f" Its CLI connection: {ti}." if ti else ""
+            if web:
                 log.warning("LARA %s (%s) dropped its audio-zone session %.0fs ago but the unit "
-                            "is alive — web page %s, control port %s. One task died, not the box.",
-                            mac, ip, delay, "answers" if web else "silent",
-                            "answers" if ctl else "silent")
+                            "is alive — its web page answers. One task died, not the box.%s",
+                            mac, ip, delay, tail)
             else:
-                log.warning("LARA %s (%s) answers nothing on :%d or :%d %.0fs after its session "
-                            "dropped — the whole unit is wedged, not just the audio zone.",
-                            mac, ip, WEB_PORT, ELKO_PORT, delay)
+                log.warning("LARA %s (%s) answers nothing on :%d %.0fs after its session "
+                            "dropped — the whole unit is wedged, not just the audio zone.%s",
+                            mac, ip, WEB_PORT, delay, tail)
+
+    def cli_socket(self, ip: str):
+        """The socket of the radio's current LMS CLI connection, or None."""
+        w = self.cli._by_host.get(ip) if self.cli else None
+        return w.get_extra_info("socket") if w is not None else None
+
+    # --- per-radio drop / reboot counters (sensor attributes) ---------------------------------
+    def load_radio_events(self) -> dict:
+        try:
+            with open(os.path.join(DATA_DIR, RADIO_EVENTS_FILE), encoding="utf-8") as f:
+                ev = json.load(f)
+            if ev.get("v") == 1 and isinstance(ev.get("radios"), dict):
+                return ev
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError):
+            log.info("could not read %s — the radios' drop and reboot counts start again",
+                     RADIO_EVENTS_FILE)
+        return {"v": 1, "since": local_now(), "radios": {}}
+
+    def count_event(self, mac: str, kind: str):
+        """kind: "drop" or "reboot". Counted, time-stamped, saved, and on the next sensor post.
+        A diagnostic: whatever is wrong (a hand-edited file, say), it logs once and moves on."""
+        try:
+            radios = self.radio_events.setdefault("radios", {})
+            r = radios.get(mac)
+            if not isinstance(r, dict):
+                r = radios[mac] = {}
+            n = r.get(kind + "s")
+            r[kind + "s"] = (n if isinstance(n, int) else 0) + 1
+            r["last_" + kind] = local_now()
+        except Exception:
+            if not self._events_save_failed:
+                self._events_save_failed = True
+                log.exception("counting a %s of %s failed", kind, mac)
+            return
+        if not os.path.isdir(DATA_DIR):
+            return
+        try:
+            path = os.path.join(DATA_DIR, RADIO_EVENTS_FILE)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(self.radio_events, f, indent=1)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            if not self._events_save_failed:
+                self._events_save_failed = True
+                log.info("could not save %s (%s) — the counts on the sensors restart with the "
+                         "add-on", RADIO_EVENTS_FILE, e)
+
+    def note_reboot(self, ip: str):
+        """srcport.py saw a radio come back from a reboot. It judges at accept, before the
+        HELO, so a radio not yet in the inventory (the scan never saw it) is counted when its
+        HELO arrives (on_slim_connect)."""
+        for mac, r in self.radios.items():
+            if (r["rec"].get("ip") or "") == ip:
+                self.count_event(mac, "reboot")
+                return
+        self._reboot_pending.add(ip)
 
     def on_slim_disconnect(self, player):
         # Not while shutting down: every radio disconnects at that moment, and a probe that
@@ -1165,6 +1234,8 @@ class Controller:
         self._stat_seen.pop(player.mac, None)
         self._blind.discard(player.mac)
         self._repushed_at.pop(player.mac, None)
+        if self._loop and not self._stopping:
+            self.count_event(player.mac, "drop")   # after the clean-up: it must never skip it
 
     def on_slim_state(self, player, what: str):
         if self.cli:
@@ -1475,12 +1546,19 @@ class Controller:
             rec = r["rec"]
             radio = self.display_name(rec, mac)
             mount = self.target.get(mac)
+            ev = self.radio_events.get("radios", {}).get(mac)
+            ev = ev if isinstance(ev, dict) else {}
             out[self.sensor_id(mac)] = (
                 self.zone_names.get(mount, mount) if mount else "off",
                 {"friendly_name": f"{radio} – Spotify",
                  "icon": "mdi:speaker" if mount else "mdi:speaker-off",
                  "radio": radio, "mac": mac, "ip": rec.get("ip") or "",
-                 "mount": mount or "", "spotify": "playing" if mount in active else "idle"})
+                 "mount": mount or "", "spotify": "playing" if mount in active else "idle",
+                 # how often it lost the audio-zone session / came back from a reboot, since
+                 # counted_since (0.5.15) — the sensor's history keeps when
+                 "drops": ev.get("drops", 0), "reboots": ev.get("reboots", 0),
+                 "last_drop": ev.get("last_drop", ""), "last_reboot": ev.get("last_reboot", ""),
+                 "counted_since": self.radio_events.get("since", "")})
         return out
 
     def record_version(self) -> list[dict]:
@@ -1840,6 +1918,7 @@ class Controller:
                                         on_state=self.on_slim_state,
                                         ports_file=os.path.join(DATA_DIR, "source_ports.json")
                                         if os.path.isdir(DATA_DIR) else None)
+            self.slim.src_ports.on_reboot = self.note_reboot
             await self.slim.start()
             self.cli = LmsCliServer(self.slim, port=self.cli_port, username=self.cli_user,
                                     password=self.cli_pass, zone_names=self.zone_names,

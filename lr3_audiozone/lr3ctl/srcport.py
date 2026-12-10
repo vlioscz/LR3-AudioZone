@@ -97,6 +97,7 @@ class SourcePorts:
         self._dropped: dict[str, float] = {}                  # ip -> SlimProto session end
         self._laras: set[str] = set()                         # ips seen on SlimProto
         self._save_failed = False
+        self.on_reboot = None   # callback(ip), set by the controller: counted on the sensor
         # The radios went unwatched from the previous run's last sign of life (`alive` in the
         # file: its clean stop, or its hourly touch() before a crash or power cut) to this
         # start — not to "now": from here on this process watches them itself.
@@ -253,6 +254,11 @@ class SourcePorts:
                         f"just have wrapped at {PORT_LAST}{where}, so this does not prove a "
                         f"reboot{after_drop}")
             self._reboot[ip] = (port, now, channel)
+            if self.on_reboot:
+                try:
+                    self.on_reboot(ip)
+                except Exception:
+                    log.exception("counting the reboot of %s failed", ip)
             moved = (f"source port {port} again, as on its {top_ch} connection "
                      f"{_span(now - top_at)} ago" if port == top else
                      f"source port went back from {top} to {port}")

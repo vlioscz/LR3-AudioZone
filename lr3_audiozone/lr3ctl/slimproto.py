@@ -18,6 +18,7 @@ import re
 import struct
 import time
 
+import tcpinfo
 from srcport import SourcePorts
 
 log = logging.getLogger("lr3.slim")
@@ -120,6 +121,9 @@ class Player:
         # stalled but is still answering from one that has gone silent for good.
         self.stat_seq = 0
         self._seen_ops: set = set()   # frame kinds already reported for this player
+        # (monotonic time, TCP_INFO) read just before each heartbeat — after a reset the
+        # kernel has torn the socket down and only this snapshot says what came before.
+        self.tcp_seen: tuple[float, dict | None] | None = None
 
     @property
     def name(self) -> str:
@@ -171,6 +175,7 @@ class SlimProtoServer:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         player: Player | None = None
+        close_note = ""
         peer = writer.get_extra_info("peername")
         # Judged at accept, like the CLI side, so that the two connections of one reconnect
         # are compared in the order they arrived; the verdict waits for the HELO's log line.
@@ -207,11 +212,24 @@ class SlimProtoServer:
                     else:
                         log.debug("slim <- %r from %s (%d B)", op, peer, length)
         except asyncio.TimeoutError:
-            log.warning("LARA %s sent nothing for %ds although it answers our heartbeat every "
-                        "5s — treating the session as dead and closing it",
-                        player.mac if player else peer, SESSION_SILENCE)
-        except (asyncio.IncompleteReadError, ConnectionError, OSError):
-            pass
+            # Before closing: does it still acknowledge our heartbeats at TCP level (one task
+            # died) or not at all (its stack is stuck)? Read from the kernel, nothing sent.
+            ti = tcpinfo.describe(tcpinfo.read(writer.get_extra_info("socket")))
+            log.warning("LARA %s sent nothing for %ds (a healthy radio answers our heartbeat "
+                        "every 5 s) — treating the session as dead and closing it%s",
+                        player.mac if player else peer, SESSION_SILENCE, f"; {ti}" if ti else "")
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+            # The radio ended it itself (FIN or reset) — how every ~29-minute outage at one
+            # site began. Were our last heartbeats still unacknowledged when it did? Said on
+            # the "disconnected" line below; read from the kernel, nothing sent.
+            ti = tcpinfo.describe(tcpinfo.read(writer.get_extra_info("socket")))
+            if not ti and player is not None and player.tcp_seen:
+                at, snap = player.tcp_seen
+                d = tcpinfo.describe(snap)
+                if d:
+                    ti = f"{d} (as of {time.monotonic() - at:.0f} s before, at our last heartbeat)"
+            how = "reset" if isinstance(e, ConnectionResetError) else "closed"
+            close_note = f" — it {how} the connection" + (f"; {ti}" if ti else "")
         finally:
             if player is None and port_note:
                 # A known radio that hung up before its HELO: the verdict on its port (a
@@ -220,7 +238,7 @@ class SlimProtoServer:
                          ip, port, port_note)
             if player and self.players.get(player.mac) is player:
                 del self.players[player.mac]
-                log.info("LARA %s disconnected", player.mac)
+                log.info("LARA %s disconnected%s", player.mac, close_note)
                 self.src_ports.dropped(player.ip)
                 if self.on_disconnect:
                     try:
@@ -369,6 +387,9 @@ class SlimProtoServer:
         hb = 0
         while self.players.get(player.mac) is player:
             hb = (hb + 1) & 0xFFFFFFFF
+            # Before sending: the previous heartbeat has had 5 s to be acknowledged.
+            player.tcp_seen = (time.monotonic(),
+                               tcpinfo.read(player.writer.get_extra_info("socket")))
             await self._send(player, b"strm", _strm_body(b"t", replay_gain=hb))
             await asyncio.sleep(5)
 

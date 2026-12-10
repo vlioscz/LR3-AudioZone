@@ -115,6 +115,10 @@ radio is playing** — "LARA Terrace", "LARA All", one of your groups — or `of
 automations: for instance, one LARA driving several speakers through relays can switch them
 according to which Spotify device was picked. A step-by-step guide with a ready-made
 automation (in Czech): [docs/rele-podle-zony.md](docs/rele-podle-zony.md).
+Since 0.5.15 its attributes also count the radio's trouble: `drops` (lost audio-zone
+connections), `reboots` (times it came back from a restart — planned ones like a power cut or
+saved settings included), `last_drop`, `last_reboot` and `counted_since`. Home Assistant's
+history then keeps when it happened, long after the add-on log has rolled over.
 
 Since 0.5.8 there is also **`sensor.lr3_audiozone`** for the add-on itself: its state is the
 version running, and its attributes say which release that is, how many versions have run
@@ -141,8 +145,9 @@ known: it is one particular unit (the oldest hardware generation of the three), 
 using the radio itself rather than anything we do during playback. Everything the add-on does
 that a normal Slim server would not is now either off by default (`park_on_zone_off`) or
 bounded, and since 0.4.2 the log reports whether a radio that drops off still answers on its
-web page and its control port — which is what tells a frozen unit from one that merely dropped
-its connection.
+web page — which is what tells a frozen unit from one that merely dropped its connection
+(since 0.5.15 only the web page is tried, plus what Home Assistant's own network stack knows
+about the radio's connections: whether it still acknowledges anything).
 
 If it happens to you: **before** pulling the mains, try a short press of the RESET pin and see
 whether `http://<radio-ip>` still loads — that answer is worth more than anything else. To take

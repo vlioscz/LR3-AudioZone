@@ -109,6 +109,10 @@ právě hraje** — „LARA Terasa", „LARA All", některá z tvých skupin —
 automatizací: třeba jedna LARA s několika reproduktory za relé je může přepínat podle toho,
 které zařízení si kdo ve Spotify vybral. Postup krok za krokem i s hotovou automatizací:
 [docs/rele-podle-zony.md](docs/rele-podle-zony.md).
+Od 0.5.15 atributy senzoru počítají i potíže rádia: `drops` (ztracená spojení audio zóny),
+`reboots` (návraty po restartu — včetně plánovaných, jako výpadek proudu nebo uložení
+nastavení), `last_drop`, `last_reboot` a `counted_since`. Historie Home Assistantu si pak
+pamatuje, kdy se to stalo, i dávno poté, co se log addonu přepsal.
 
 Od 0.5.8 má senzor i addon sám, **`sensor.lr3_audiozone`**. Jeho stav je verze, která běží.
 V atributech je, kolikáté vydání to je, kolik verzí už na téhle instalaci běželo (počítá se
@@ -134,8 +138,10 @@ známá.** Co se ví: je to vždy jedna konkrétní jednotka (nejstarší hardwa
 děje se to **ve chvíli, kdy jí addon neposílá nic než pětisekundový heartbeat**, a navazuje to
 na to, že rádio někdo fyzicky použil — ne na nic, co děláme během přehrávání. Všechno, co addon
 dělá nad rámec běžného Slim serveru, je dnes buď vypnuté (`park_on_zone_off`), nebo omezené, a
-od 0.4.2 log hlásí, jestli rádio, které se odpojilo, ještě odpovídá na webové stránce a na
-řídicím portu — tím se pozná zatuhlá jednotka od té, která jen ztratila spojení.
+od 0.4.2 log hlásí, jestli rádio, které se odpojilo, ještě odpovídá na webové stránce — tím
+se pozná zatuhlá jednotka od té, která jen ztratila spojení (od 0.5.15 se zkouší jen webová
+stránka a k tomu, co o spojení s rádiem ví síťová vrstva samotného Home Assistantu: jestli
+rádio ještě něco potvrzuje).
 
 Když se to stane tobě: **než** vytáhneš napájení, zkus krátký stisk RESET a jestli se načte
 `http://<ip-lary>` — tahle odpověď má větší cenu než cokoli jiného. Úplně mimo hru dostaneš

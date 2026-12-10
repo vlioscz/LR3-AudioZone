@@ -20,6 +20,9 @@ adresy rádia (stejně jako jméno mountu v logu, např. `lara_1030d9`).
 | `mount` | technické jméno zóny (`lara_1030d9`, `all`, `grp1`…) |
 | `spotify` | `playing`, když Spotify do té zóny právě hraje, `idle` při pauze |
 | `mac`, `ip` | adresa rádia |
+| `drops`, `last_drop` | kolikrát rádio ztratilo spojení audio zóny a kdy naposledy (od 0.5.15) |
+| `reboots`, `last_reboot` | kolikrát se rádio vrátilo po restartu a kdy naposledy — počítají se i plánované (výpadek proudu, uložení nastavení) |
+| `counted_since` | od kdy se počítá |
 
 **Kde najdu přesná jména senzorů:** v logu addonu hned po startu je řádek
 `Home Assistant sensors: sensor.lr3_audiozone (LR3 AudioZone), sensor.lr3_lara_1030d9 (LARA Terasa), …`. Nebo v HA

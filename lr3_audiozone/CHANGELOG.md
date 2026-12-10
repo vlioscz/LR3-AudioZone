@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.15
+
+- **Less traffic to a radio that is in trouble.** After a radio drops its audio-zone
+  connection, the add-on checks whether it is still alive on its web port only; it no
+  longer knocks on the radio's control port (61695) at that moment. In months of logs the
+  second port never told anything the first did not. (The radio search at add-on start still
+  uses that port once, as before.)
+- **The log says whether a failing radio's network is still answering.** When a radio's
+  connection ends — it closes it itself, or goes silent — the line now adds what the Home
+  Assistant box's own network stack knows about that connection: when the radio last
+  acknowledged anything, and whether what we sent it was left unacknowledged. That tells a
+  radio whose network has stopped from one where only the audio task hung. Nothing extra is
+  sent to the radio; it is only read. (After a reset the line gives the state as of the last
+  heartbeat, a few seconds before.)
+- **Each radio's sensor counts its dropouts and reboots.** `sensor.lr3_lara_*` gains
+  `drops`, `reboots`, `last_drop`, `last_reboot` and `counted_since`, kept across restarts,
+  so Home Assistant's history shows when a radio had trouble long after the log has rolled
+  over. Reboots include planned ones (a power cut, saved settings).
+
 ## 0.5.14
 
 - **The log now tells a radio that rebooted from one that only reconnected.** Both
