@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.16
+
+- **Picking a song in a playlist plays that song.** Sometimes Spotify started the first
+  song of the list instead of the one you tapped. The Spotify engine (librespot, from
+  raspotify) is updated from 0.48.2 to 0.48.4, which fixes it.
+- The same update stops the `base64 decoding failed` warnings in the log, and a malformed
+  pairing request from the local network no longer crashes the engine.
+- **Not fixed yet:** now and then (about 1 song in 80) a song stops in the middle and,
+  after up to ~16 s of silence, the player moves on, sometimes skipping the following song
+  too. That is a known librespot fault (a piece of the song never arrives from Spotify and
+  is not asked for again); its fix has not been accepted by the librespot project yet and
+  will come with a later update.
+
 ## 0.5.15
 
 - **Less traffic to a radio that is in trouble.** After a radio drops its audio-zone

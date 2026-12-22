@@ -34,9 +34,9 @@ RUN set -eu; \
       armv7|armhf) DEB_ARCH=armhf ;; \
       *) echo "Unsupported BUILD_ARCH: ${BUILD_ARCH}" >&2; exit 1 ;; \
     esac; \
-    DEB="raspotify_0.48.2.librespot.v0.8.0-9c7d756_${DEB_ARCH}.deb"; \
+    DEB="raspotify_0.48.4.librespot.v0.8.0-99b6088_${DEB_ARCH}.deb"; \
     curl -fsSL -o /tmp/librespot.deb \
-      "https://github.com/dtcooper/raspotify/releases/download/0.48.2/${DEB}"; \
+      "https://github.com/dtcooper/raspotify/releases/download/0.48.4/${DEB}"; \
     dpkg-deb -x /tmp/librespot.deb /tmp/rasp; \
     install -m 0755 "$(find /tmp/rasp -type f -name librespot | head -1)" /usr/local/bin/librespot; \
     rm -rf /tmp/librespot.deb /tmp/rasp; \

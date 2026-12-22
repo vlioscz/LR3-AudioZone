@@ -37,7 +37,16 @@ stable stream + Spotify Connect. This repo owns everything about **driving LARA 
 - ✅ **In daily production use since 0.3.x** at three installations, two of them with three
   radios. Everything below ("what has not run on hardware") is long since obsolete: the whole
   Spotify-driven loop, multi-radio, groups and the idle→off machine all run in the field.
-- **Current version 0.5.15** (radio health: probe on :80 only, the kernel's TCP state of a
+- **Current version 0.5.16** (raspotify 0.48.2 → 0.48.4 = librespot 0.8.0-99b6088: picking a
+  song in a playlist no longer plays the first one, librespot #1795; flags and the onevent
+  hook unchanged, only `--enable-device-auth` added, and the `Loading <…>` log line gained
+  `from <artists>`. **Still open:** ~1.3 % of songs stop mid-way and are skipped —
+  `Skipping to next track, unable to get next packet … Deadline expired` (a stalled CDN range
+  request never re-requested; site 5: 30 in 2 277 loads). Fix only in librespot PR #1791,
+  unmerged and unreviewed as of 2026-12-22; owner's decision: wait for it in raspotify, no
+  own librespot build — the image is built on each customer's HA Green, a Rust build there
+  is not an option, and own binaries of unmerged code are ours to maintain.
+  0.5.15 radio health: probe on :80 only, the kernel's TCP state of a
   failing radio in the log, drop/reboot counters on the sensors; 0.5.14 source port + reboot
   verdict on every connect line, `stream_watch` quiet about a dead address; 0.5.13 `stream_watch` diagnostic; 0.5.12 no leaked-password defaults;
   0.5.11 groups of one/all/overlapping radios; 0.5.10 a zone starts only on `playing`; 0.5.9 rate_match clean-up; 0.5.8 added
