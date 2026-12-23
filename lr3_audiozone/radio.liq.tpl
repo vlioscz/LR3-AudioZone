@@ -24,15 +24,13 @@ settings.frame.audio.samplerate.set(%%SAMPLERATE%%)
 # a posílá raw S16 PCM na stdout. Píše RYCHLEJI než realtime, takže bez omezení
 # se buffer plní až na 'max' a tam trvale stojí — to je zdroj latence i "dojezdu" při stopu.
 # Držíme ho krátký (0.4/0.8 s); rezervu proti jitteru drží vnitřní buffer librespotu
-# a práh v LAŘE (viz buffer_seconds), ne tenhle FIFO.
+# a práh v LAŘE (pevných 64 KB; buffer_seconds ho neovlivní), ne tenhle FIFO.
 #
 # Hlasitost řeší librespot softwarově (výchozí chování, tj. BEZ --volume-ctrl fixed), takže
-# posuvník v aplikaci Spotify funguje a je to jediný ovladač hlasitosti.
+# posuvník v aplikaci Spotify funguje. Druhý ovladač jsou od 0.6.0 tlačítka na rádiu (slimproto.py, step_volume).
 # Historie, ať se to nezkouší znovu: --volume-ctrl fixed drží stream v plné úrovni, ale zároveň
-# Connect zařízení odebere schopnost hlasitosti — posuvník v appce tím úplně zmizí. Šlo se na to
-# proto, aby hlasitost patřila rádiu; jenže na LAŘE fw 3.7.001 tlačítka hlasitosti při přehrávání
-# audio zóny fungují jen jako mute/unmute a `audg` se na výstupu neprojeví. Regulace na rádiu
-# tedy reálně neexistuje a jediné funkční místo je tady.
+# Connect zařízení odebere schopnost hlasitosti — posuvník v appce tím úplně zmizí. Že `audg`
+# na fw 3.7.001 nefunguje, byl omyl (posílali jsme špatnou stupnici, viz CLAUDE.md „Volume“).
 # --onevent zapisuje stav do /tmp/spotify_state_<mount> a skladbu do /tmp/spotify_track_<mount>.
 #
 # %%LIBRESPOT_CACHE_ARGS%% skládá controller podle volby spotify_remote_access. Přihlášení a

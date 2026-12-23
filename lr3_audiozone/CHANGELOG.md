@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.6.0
+
+- **The + and − buttons on the radio work while Spotify plays.** Until now they did nothing in
+  the audio zone: the radio asks the add-on to change the volume, and the add-on did not answer.
+- **⚠️ Spotify may play quieter than before — turn the radio up.** Every zone start used to push
+  the radio to full volume by mistake (the level was sent in the wrong scale, so anything meant
+  100 %), and the radio could stay at full volume for its own stations afterwards. Now the
+  add-on leaves the radio's volume alone. The radio has one level for its stations and for
+  Spotify; set it with its buttons. After a power cut a LARA starts at 50 %.
+- `zone_volume` still sets where the slider in the Spotify app starts, and nothing else.
+- Right after this update the add-on may not know how loud a radio is until the radio enters the
+  zone from one of its stations. The first press of + or − then counts from 50 %.
+- **A radio no longer stays silent when Spotify starts after its own station.** In rare cases
+  the radio took the command to play and then never fetched any sound. The add-on now always
+  ends the previous stream first — also when it restarts a radio after a dropout, where the
+  missing stop could leave the zone silent until Spotify was paused.
+- **A radio that says it is playing but receives nothing is started once more.** After a
+  longer interruption of the music a LARA could come back "playing" with nothing to play. If it
+  has received nothing for 30 seconds, is still talking to the add-on and the music source is
+  running, the add-on starts it again — once, and not again until sound has flowed. (On a test
+  radio, after a 20–60 s interruption 0.5.16 stayed silent 3 times out of 3; 0.6.0 came back
+  6 times out of 6.)
+- **Spotify stops the radio's own station before it takes over** (`stop_station_first`, on by
+  default). Replacing a playing internet station costs this firmware a little memory each time;
+  after roughly 10 to 30 such switches the radio stops receiving until it restarts. If a radio is
+  playing one of its stations when Spotify starts, the add-on first asks it what it is doing
+  and sends it Stop — two short commands on its control port (61695), nothing else. It never
+  delays the start by more than about a second. Turn it off if you prefer nothing to be sent to
+  that port. The same memory loss happens the other way round, when a station is started on the
+  radio over playing Spotify — the add-on cannot prevent that one, so **press Stop on the radio
+  before every switch**.
+- **Commands to a radio are never sent in one network packet.** A LARA obeys only the first one
+  in each packet and ignores the rest, so a start could occasionally get lost. The add-on also no
+  longer sends `aude`, a command this firmware does not know.
+- **The log tells a radio that went deaf from one that froze.** When a radio drops out and its
+  web page does not answer, the line now says which: it ended the connection itself (it has gone
+  deaf — it usually comes back by itself within about 30 minutes) or it went silent (frozen, or
+  without power — it needs a power cycle). The README explains both and recommends the radio's
+  Network Watchdog.
+- **A restart the source port missed is now caught.** Right after a restart a LARA reports
+  "stopped" and its volume as soon as it logs in, and never does that on a plain reconnect. The
+  log and the radio's sensor (`reboots`) now count such a restart too.
+- `buffer_seconds` is marked as having no effect (the radios start at 64 KB whatever they are
+  told), and it no longer influences how full the add-on keeps a radio's buffer.
+
 ## 0.5.16
 
 - **Picking a song in a playlist plays that song.** Sometimes Spotify started the first

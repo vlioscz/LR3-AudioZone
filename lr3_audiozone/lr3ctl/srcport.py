@@ -65,6 +65,8 @@ SAME_OUTAGE = 60.0
 # the counter wrapping, if it could have burnt through to it at this rate (generous).
 UNWATCHED_BURN = 100
 TOUCH_EVERY = 3600.0    # a sign of life in the file this often (one small write an hour)
+# A reboot the port already called this recently is the one the CLI's boot sign is about.
+BOOT_SIGN_SAME = 120.0
 FILE_VERSION = 1
 
 
@@ -93,6 +95,7 @@ class SourcePorts:
         self._path = path
         self._max: dict[str, tuple[int, float, str]] = {}     # ip -> (port, when, channel)
         self._reboot: dict[str, tuple[int, float, str]] = {}  # ip -> (port, when, channel)
+        self._reboot_mono: dict[str, float] = {}   # ip -> when (monotonic) its last reboot was called
         self._conn_at: dict[tuple[str, str], float] = {}      # (ip, channel) -> last connect
         self._dropped: dict[str, float] = {}                  # ip -> SlimProto session end
         self._laras: set[str] = set()                         # ips seen on SlimProto
@@ -189,6 +192,43 @@ class SourcePorts:
             log.exception("source-port bookkeeping failed for %s:%s", ip, port)
             return ""
 
+    def boot_sign(self, ip: str, port: int):
+        """The radio said, on its CLI connection, that it has just started.
+
+        Right after logging in on the CLI, fw 3.7.001 sends `stop` and its absolute volume
+        only on the first login after a (re)start: a flag set at boot and cleared once sent
+        (firmware read, 2026-12-22). Site 5: it came with 17 of 23 reboots the source port
+        caught, and with 1 of 88 connections the port called "no reboot" — and that one was a
+        reboot (default volume 50, its two neighbours rebooted the same minute; it had burnt
+        ports against an unreachable HA and climbed past its old maximum). So it confirms a
+        reboot even against the port; its absence proves nothing (6 reboots came without it).
+        Logged, and counted on the sensor unless the port already counted this one."""
+        try:
+            if not ip or ip not in self._laras:
+                return
+            # Monotonic, like the reorder window: HA Green has no RTC, and NTP steps its wall
+            # clock exactly when a power cut has rebooted the radios too (review of 0.6.0).
+            mnow = self._mono()
+            seen = self._reboot_mono.get(ip)
+            if seen is not None and mnow - seen <= BOOT_SIGN_SAME:
+                log.info("CLI client %s:%s sent `stop` and its volume right after logging in, "
+                         "which a LARA does only after a restart — confirms the reboot",
+                         ip, port)
+                return
+            # Dated like the connection it came on when that is the highest port, so that a
+            # SlimProto connection from a port just below it reads as "the same boot".
+            top = self._max.get(ip)
+            when = top[1] if top is not None and top[0] == port else self._clock()
+            self._reboot[ip] = (port, when, "CLI")
+            self._reboot_mono[ip] = mnow
+            log.info("CLI client %s:%s sent `stop` and its volume right after logging in, "
+                     "which a LARA does only after a restart — the radio REBOOTED, although "
+                     "its source port did not show it", ip, port)
+            if self.on_reboot:
+                self.on_reboot(ip)
+        except Exception:   # a diagnostic must never cost a radio its session
+            log.exception("reboot bookkeeping failed for %s:%s", ip, port)
+
     def _connected(self, ip: str, port: int, channel: str) -> str:
         if not ip or not isinstance(port, int) or not 0 < port <= PORT_LAST:
             return ""
@@ -254,6 +294,7 @@ class SourcePorts:
                         f"just have wrapped at {PORT_LAST}{where}, so this does not prove a "
                         f"reboot{after_drop}")
             self._reboot[ip] = (port, now, channel)
+            self._reboot_mono[ip] = mnow
             if self.on_reboot:
                 try:
                     self.on_reboot(ip)

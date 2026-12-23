@@ -39,17 +39,18 @@ ovládání. Žádné záložní rádio, žádné presety.
    o zlomek procenta mimo reálný čas a zvuk posílaný přesně v reálném čase se před ní dřív
    hromadil, až zpoždění narostlo na desítky vteřin (`rate_match`).
 4. Addon je zároveň **Slim server** — dvě služby:
-   - **SlimProto** na TCP `:3483` — přenos zvuku, hlasitost, zapnutí/vypnutí výstupů.
+   - **SlimProto** na TCP `:3483` — přenos zvuku (spuštění, zastavení) a hlasitost rádia.
    - **LMS CLI** na TCP `:9595` — textový kanál, kterým se LARA ptá, co hraje, a kterým
      posílá stisky svých vlastních tlačítek zpět nám. Tudy jí posíláme i **název skladby
      a interpreta**, takže na displeji běží hrající skladba, ne název zóny.
 5. Když se Spotify rozehraje, addon pošle dotčeným rádiům `strm-s` → **přepnou se do audio zóny**
    a hrají. Vlastní zařízení rádia má přednost před skupinovým: pustíš-li hudbu do „LARA Koupelna"
    uprostřed skupinového poslechu, koupelna se odpojí a ostatní hrají dál.
-6. **Hlasitost je posuvník v aplikaci Spotify.** Je to jediný ovladač: firmware 3.7.001
-   hlasitost poslanou po síti ignoruje a vlastní tlačítka rádia během přehrávání zóny jen
-   ztlumí a obnoví.
-7. Když Spotify přestane hrát a uplyne `idle_timeout`, addon pošle `strm-q` a ztlumí výstupy.
+6. **Hlasitost má dva ovladače:** posuvník v aplikaci Spotify a tlačítka + a − na rádiu.
+   Rádio má jednu hlasitost společnou pro své stanice i audio zónu a addon ji při zapnutí zóny
+   nechává, jaká je — rádio ztlumené kvůli stanicím tedy bude potichu hrát i Spotify.
+   Po výpadku napájení začíná LARA na 50 %.
+7. Když Spotify přestane hrát a uplyne `idle_timeout`, addon pošle `strm-q` a zvuk se zastaví.
    Rádio zůstane ukazovat audio zónu, dokud se ho někdo nedotkne; vracení na seznam stanic
    přes port 61695 je **volitelné** (`park_on_zone_off`, standardně vypnuté — viz poznámka níže).
 8. **Tlačítka na rádiu:** do audio zóny rádio přepíná jen Spotify, play a pause na rádiu se
@@ -85,11 +86,12 @@ přihlášení admin/heslo) → sekce **„Audio zone function"**. Port SlimProt
 | `groups` | `[]` | Vlastní zařízení pro ručně vybrané sady místností, např. „Dovnitř" = koupelna + obývák. Rádia pojmenuj tak, jak se jmenují ve Spotify; na předponě „LARA " ani na velikosti písmen nezáleží. Skupina může mít i jediné rádio nebo všechna rádia a jedno rádio může být v kolika skupinách chceš — druhé jméno pro tytéž reproduktory je přesně to, co potřebuje přepínání relé podle zvoleného zařízení ([docs/rele-podle-zony.md](docs/rele-podle-zony.md)). Když se skupiny překrývají, společné rádio dostane ta menší. Jméno nesmí mít jiné zařízení. Každá skupina je samostatný Spotify přehrávač, který běží pořád (výkon procesoru a až `audio_cache_mb` na disku), takže zakládej jen ty, které používáš. |
 | `lara_name_prefix` | `true` | Předsadit názvům „LARA " („LARA Kuchyň" vs. „Kuchyň"). |
 | `scan_subnet` | prázdné | Podsíť k prohledání, např. `10.0.0`. Prázdné = ta, ve které je HA. |
-| `zone_volume` | `90` | Kde u každé zóny začíná posuvník ve Spotify. `0` = nechat naplno. Od 0.4.0 nastavuje hlasitost Spotify, ne rádia — rádio hlasitost poslanou po síti ignoruje. |
-| `buffer_seconds` | `2.7` | Kolik zvuku si rádio nabere, než se ozve první tón. **Nad zhruba 2,6 už to nemá žádný vliv**: rádia začnou hrát kolem 60 KB, ať jim řekneme cokoli (tak začala každá relace na dvou instalacích nastavených na 4,0). Vypadávající hudbu to nevyléčí. |
+| `zone_volume` | `90` | Kde u každé zóny začíná posuvník ve Spotify. `0` = nechat naplno. Nastavuje jen hlasitost Spotify; vlastní hlasitost rádia zůstává, jaká je, a mění se tlačítky na rádiu. |
+| `buffer_seconds` | `2.7` | **Nemá žádný vliv.** Rádia (firmware 3.7.001) začnou hrát při 64 KB, ať jim řekneme cokoli. Volba zůstává jen kvůli tomu, aby uložená nastavení zůstala platná. |
 | `idle_timeout` | `60` | Vteřin ticha ve Spotify, než se rádio uvolní. **Nedávej sem málo** — viz varování níže. Pod 45 tě addon upozorní v logu. |
 | `control_mode` | `slimproto` | `slimproto` = řídit LARA. `off` = jen najít a logovat; výhradně na krátkou diagnostiku, viz níže. |
-| `park_on_zone_off` | `false` | Vypnuto: po skončení hudby se stream jen zastaví a ztlumí, rádio zůstane ukazovat audio zónu, dokud se ho někdo nedotkne. Zapnuto: navíc přepne zdroj zpět na seznam stanic přes port 61695. Než to zapneš, přečti si poznámku níže. |
+| `park_on_zone_off` | `false` | Vypnuto: po skončení hudby se stream jen zastaví, rádio zůstane ukazovat audio zónu, dokud se ho někdo nedotkne. Zapnuto: navíc přepne zdroj zpět na seznam stanic přes port 61695. Než to zapneš, přečti si poznámku níže. |
+| `stop_station_first` | `true` | Když se Spotify spouští na rádiu, které hraje některou ze svých internetových stanic, addon se rádia nejdřív zeptá, co dělá, a pošle mu Stop (dva krátké povely na port 61695, bez hesla). Nahrazení hrající stanice bez zastavení způsobí, že rádio zhruba po 10 až 30 přepnutích ohluchne — viz „Výpadky a zatuhávání rádií“ níže. Start to nezdrží o víc než asi vteřinu. Vypnuto: zóna naběhne rovnou přes stanici, jako před 0.6.0. |
 | `cli_port` | `9595` | Port LMS CLI — musí sedět s „CLI port" v konfiguraci LARY. |
 | `cli_username` / `cli_password` | prázdné | Přihlášení, které LARA na CLI posílá. Nech prázdné, pokud žádné nemá. |
 | `lara_username` | `admin` | Uživatel LARA — potřebný jen pro `park_on_zone_off` (port 61695). |
@@ -130,21 +132,42 @@ posledních několik vteřin skladby se zahodí. Jedna instalace jela na 20 s a 
 že *žádná písnička nedohraje do konce*. **60 je rozumná hodnota** a jediná cena je, že zóna po
 zastavení hudby ještě chvíli visí na displeji.
 
-## ⚠️ Zatuhávání rádií (nevyřešeno)
+## ⚠️ Výpadky a zatuhávání rádií
 
-Na jedné instalaci se třemi LARAmi jedno rádio opakovaně zatuhlo tak, že bylo nutné vytáhnout
-je ze zásuvky — mrtvá tlačítka, nedostupná webová stránka, neviditelné na síti. **Příčina není
-známá.** Co se ví: je to vždy jedna konkrétní jednotka (nejstarší hardwarová generace ze tří),
-děje se to **ve chvíli, kdy jí addon neposílá nic než pětisekundový heartbeat**, a navazuje to
-na to, že rádio někdo fyzicky použil — ne na nic, co děláme během přehrávání. Všechno, co addon
-dělá nad rámec běžného Slim serveru, je dnes buď vypnuté (`park_on_zone_off`), nebo omezené, a
-od 0.4.2 log hlásí, jestli rádio, které se odpojilo, ještě odpovídá na webové stránce — tím
-se pozná zatuhlá jednotka od té, která jen ztratila spojení (od 0.5.15 se zkouší jen webová
-stránka a k tomu, co o spojení s rádiem ví síťová vrstva samotného Home Assistantu: jestli
-rádio ještě něco potvrzuje).
+LARA (firmware 3.7.001) selhává **dvěma různými způsoby**. Oba jsou potvrzené na víc kusech
+a log addonu je od 0.6.0 rozliší. Vychází to z rozboru firmwaru a ze všech výpadků na jedné
+instalaci se třemi rádii:
 
-Když se to stane tobě: **než** vytáhneš napájení, zkus krátký stisk RESET a jestli se načte
-`http://<ip-lary>` — tahle odpověď má větší cenu než cokoli jiného. Úplně mimo hru dostaneš
+- **Rádio ohluchne.** Dál vysílá, ale nic nepřijímá (nejspíš se mu zaplní malá paměť síťové
+  části). Spojení audio zóny ukončí samo, webová stránka se nenačte, tlačítka ale fungují.
+  **Samo se vrátí asi po 29 minutách.** V logu je *„it is restarting, or it has gone deaf"*.
+- **Rádio zamrzne.** Stojí všechno: tlačítka, displej i síť. Addon spojení ukončí po 90 s
+  ticha. Pomůže jen **odpojení napájení**. V logu je *„it has most likely frozen as a whole
+  (or lost power)"*.
+
+**Proč rádio ohluchne** (vlastní měření na skutečném kusu, prosinec 2026): nahrazení
+**čehokoli, co hraje**, oběma směry — výběr jiné stanice, když nějaká hraje, spuštění Spotify
+přes hrající stanici i spuštění stanice přes hrající Spotify — stojí firmware pokaždé kousek
+paměti. Zhruba po 10 až 30 takových přepnutích rádio ohluchne, dokud se nerestartuje. Když se
+nejdřív zastaví, nestane se to: 200 přepnutí stanic, 73 startů Spotify a 91 startů stanice přes
+Spotify za sebou, pokaždé se Stop předem, a ani jednou neohluchlo. Od 0.6.0 addon hrající
+stanici před Spotify zastaví sám (`stop_station_first`); opačný směr je na tom, kdo stojí u
+rádia. Proto: **před každým přepnutím nejdřív stiskni na rádiu Stop** — před výběrem jiné
+stanice i před přechodem ze Spotify na stanici.
+
+**Doporučení: zapni v rádiu Network Watchdog.** Je v nastavení LAN (zaškrtnout, perioda 30 s,
+počet 3). Rádio pinguje router a když ~90–120 s nedostane odpověď, restartuje se. Ohluchlé rádio
+se tak vrátí za ~2 minuty místo ~30. Na zamrznutí nepomáhá. Pozor: restartuje i zdravá rádia,
+kdykoli router nejede déle než asi 2 minuty. Uložení nastavení LAN rádio jednou restartuje.
+
+Addon na žádnou z poruch nereaguje dalšími pokusy ani provozem navíc, jen je hlásí. (Jediné
+nové spuštění, které udělá, je u rádia, které tvrdí, že hraje, ale 30 s nic nepřijalo, zatímco
+zdroj hudby běží — jednou, a znovu až poté, co mezitím zvuk tekl.) Od 0.4.2
+log říká, jestli odpojené rádio ještě odpovídá na webové stránce. Od 0.5.15 k tomu přidává, co
+o spojení s rádiem ví síťová vrstva samotného Home Assistantu.
+
+Když se to stane tobě: **než** vytáhneš napájení, zkus krátký stisk RESET. Když zabere, rádio
+jen ohluchlo; když se nestane nic, zamrzlo. Úplně mimo hru dostaneš
 rádia vypnutím „Audio zone function" ve webovém rozhraní každé LARY. **Nepoužívej na to
 `control_mode: off`** — když jsou porty addonu zavřené, rádia se na ně dobývají pořád dokola
 (naměřeno ~40 nových spojení za hodinu proti ~0,35 při běžném provozu), což je pro ně horší než
@@ -166,6 +189,6 @@ nikdy nehrají a jediné, co to prozradí, je varování v logu.
   rostlo o 12 s za hodinu, dokud rádio po 2 h 16 min nevypadlo. Od chvíle, kdy addon
   posílá tempem rádií, drží instalace se třemi rádii hodiny stabilní buffer a nulový
   backlog, včetně relace 2 h 41 min.
-- 🔎 **Otevřené:** zatuhávání výše.
+- 🔎 **Otevřené:** výpadky a zatuhávání rádií výše (věc firmwaru; log řekne, o který šlo).
 - Testovací nástroj bez nasazení add-onu:
   `python tools/zone_test.py <ip-tohoto-stroje> --proxy <url-mp3-streamu>`

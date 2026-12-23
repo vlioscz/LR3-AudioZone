@@ -82,6 +82,10 @@ class LmsCliServer:
         self.on_command = on_command   # async callback(player_mac, verb) for play/stop/power
         self._listeners: set[asyncio.StreamWriter] = set()
         self._session_start: dict[int, float] = {}   # id(writer) -> when this CLI session opened
+        # id(writer) -> (peer ip, port, what of the boot sign it has sent so far): a radio that
+        # sends `stop` AND its absolute volume in the first HANDSHAKE_GRACE seconds has just
+        # (re)started (srcport.boot_sign). Removed once judged, so it is judged once.
+        self._boot_seen: dict[int, tuple[str, int, set]] = {}
         self._by_host: dict[str, asyncio.StreamWriter] = {}   # peer IP -> its live connection
         self._server: asyncio.AbstractServer | None = None
 
@@ -98,6 +102,7 @@ class LmsCliServer:
         log.info("CLI client connected: %s%s", peer,
                  ports.connected(host, port, "CLI") if ports is not None else "")
         self._session_start[id(writer)] = time.monotonic()
+        self._boot_seen[id(writer)] = (host, port, set())
         # This firmware opens a fresh CLI connection on every reconnect and never closes the
         # one it walked away from, so both ends keep an ESTABLISHED socket for a session that
         # will never speak again. Close the superseded one here — on evidence of replacement,
@@ -138,6 +143,7 @@ class LmsCliServer:
                 self._by_host.pop(host, None)
             self._listeners.discard(writer)
             self._session_start.pop(id(writer), None)
+            self._boot_seen.pop(id(writer), None)
             log.info("CLI client disconnected: %s", peer)
             try:
                 writer.close()
@@ -220,7 +226,7 @@ class LmsCliServer:
             f"time:{p.elapsed:.2f}",
             "rate:1",
             "duration:0",
-            f"mixer volume:{p.volume}",
+            f"mixer volume:{p.shown_volume}",
             "playlist repeat:0",
             "playlist shuffle:0",
             "playlist mode:off",
@@ -243,6 +249,27 @@ class LmsCliServer:
             "remote:1",
             "duration:0",
         ]
+
+    def _boot_sign(self, writer, what: str):
+        """Note `stop` / an absolute volume early in a CLI session; both = the radio restarted.
+
+        After a restart fw 3.7.001 sends both right after `login` (that is the "state dump"
+        HANDSHAKE_GRACE has always ignored as a command) and never on a plain reconnect.
+        Read-only: it only feeds the reboot verdict and the sensor's count."""
+        key = id(writer)
+        seen = self._boot_seen.get(key)
+        if seen is None:
+            return
+        if time.monotonic() - self._session_start.get(key, 0.0) >= HANDSHAKE_GRACE:
+            self._boot_seen.pop(key, None)
+            return
+        host, port, kinds = seen
+        kinds.add(what)
+        if {"stop", "volume"} <= kinds:
+            self._boot_seen.pop(key, None)
+            ports = getattr(self.slim, "src_ports", None)
+            if ports is not None:
+                ports.boot_sign(host, port)
 
     async def _invoke(self, mac: str, verb: str):
         if self.on_command:
@@ -314,6 +341,28 @@ class LmsCliServer:
                 out.extend(self._player_fields(pl, i))
             return out
 
+        # The restart sign (`stop` + its absolute volume right after login) is noted before
+        # anything else: after a reboot the CLI can log in before the radio's SlimProto HELO,
+        # and the commands of a radio not yet connected are not otherwise acted on.
+        # A radio we have put into a zone is not one that has just started: its `stop` is a
+        # press or the echo of our strm-q, its volume the report a zone start brings.
+        if pid and not (p is not None and p.current_mount) and (
+                verb == "stop" or (verb == "mixer" and arg1.lower() == "volume"
+                                   and len(cmd) > 2 and cmd[2].isdigit())):
+            self._boot_sign(writer, "stop" if verb == "stop" else "volume")
+
+        if verb == "mixer" and arg1.lower() == "volume" and len(cmd) > 2 and cmd[2].isdigit():
+            # An absolute value is a report — on entering the zone, on mute/unmute and after a
+            # restart. Recorded, never answered; and recorded by MAC, because after a restart it
+            # can come before the radio's SlimProto connection does.
+            mac = pid.lower() if pid else (p.mac if p else None)
+            if mac:
+                age = time.monotonic() - self._session_start.get(id(writer), -1e9)
+                self.slim.volume_reported(mac, int(cmd[2]), on_login=age < HANDSHAKE_GRACE)
+                log.info("LARA %s reports volume=%s%s", mac, cmd[2],
+                         " (muted)" if p and p.muted else "")
+            return tokens
+
         if not p:
             # Nothing connected over SlimProto yet — answer structurally, not with an error.
             return self._reply(tokens, "0") if tokens[-1] == "?" else tokens
@@ -367,22 +416,23 @@ class LmsCliServer:
             val = cmd[2] if len(cmd) > 2 else "?"
             if what == "volume":
                 if val == "?":
-                    return self._reply(tokens, p.volume)
+                    return self._reply(tokens, p.shown_volume)
                 try:
-                    vol = p.volume + int(val) if val[0] in "+-" else int(val)
+                    n = int(val)
                 except ValueError:
                     return tokens
-                # Recorded, not acted on. Answering with `audg` was tried (0.3.2) to give the
-                # LARA's volume buttons an effect; on fw 3.7.001 they still only mute/unmute
-                # and the gain never reaches the output. Volume therefore lives in librespot,
-                # and sending `audg` here would only add a second, invisible stage.
-                p.volume = max(0, min(100, vol))
-                log.info("LARA %s reports volume=%d", p.mac, p.volume)
+                # The radio's own buttons (an absolute value was handled above). In the zone they
+                # change nothing by themselves: the radio sends +5/-5 and waits for the server to
+                # set the level (seen on a real unit, 2026-12-22). The answer tried in 0.3.2
+                # failed only because its scale was wrong and every level came out as 100 %.
+                known = p.volume is not None
+                vol = await self.slim.step_volume(p.mac, n)
+                log.info("LARA %s volume button %s -> %s%%%s", p.mac, val, vol, "" if known
+                         else " (its real level was not known, counted from the default)")
                 return tokens
             if what == "muting":
-                # Logged at INFO on purpose: the LARA's volume buttons behave as mute/unmute
-                # on fw 3.7.001 and we still do not know what they actually send. Whatever
-                # turns up here is the evidence needed to give them a real effect.
+                # fw 3.7.001 never sends `mixer muting` (firmware read 2026-12-22: a mute is
+                # reported as `mixer volume 0`). Logged at INFO in case other firmware does.
                 log.info("LARA %s mixer muting %s", p.mac, val)
                 return self._reply(tokens, 0)
             log.info("LARA %s mixer %s (unhandled)", p.mac, " ".join(cmd[1:]))
@@ -448,7 +498,7 @@ class LmsCliServer:
         elif what == "power":
             lines.append([player.mac, "power", "1" if player.powered else "0"])
         elif what == "volume":
-            lines.append([player.mac, "mixer", "volume", str(player.volume)])
+            lines.append([player.mac, "mixer", "volume", str(player.shown_volume)])
         elif what == "mode":
             if player.mode == "play":
                 lines.append([player.mac, "playlist", "newsong", self._title(player), "0"])

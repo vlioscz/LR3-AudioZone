@@ -41,7 +41,7 @@ you stop playing, the radio is released back to its own controls. No fallback ra
    clock: a LARA runs a fraction of a percent off real time, and audio sent in exact real time
    used to pile up in front of it until the delay reached tens of seconds (`rate_match`).
 4. The add-on is also a **Slim server** — two services:
-   - **SlimProto** on TCP `:3483` — audio transport, volume, powering outputs on/off.
+   - **SlimProto** on TCP `:3483` — audio transport (start/stop) and the radio's volume.
    - **LMS CLI** on TCP `:9595` — the text channel the LARA uses to ask what is playing and to
      send its own button presses back to us. This is also how we feed it the **track title and
      artist**, so the display shows the playing track, not the zone name.
@@ -49,11 +49,12 @@ you stop playing, the radio is released back to its own controls. No fallback ra
    into the audio zone** and play. A radio's own device takes precedence over any group: start
    music on "LARA Bathroom" in the middle of a group session and the bathroom leaves the group
    while the others keep playing.
-6. **Volume is the slider in the Spotify app.** It is the only control: on firmware 3.7.001 the
-   radio ignores volume sent over the network, and its own buttons only mute and unmute while a
-   zone is playing.
-7. When Spotify stops and `idle_timeout` passes, the add-on sends `strm-q` and mutes the
-   outputs. The radio keeps showing the audio zone until somebody touches it; switching it back
+6. **Volume has two controls:** the slider in the Spotify app, and the radio's own + and −
+   buttons. The radio keeps one level for its stations and the audio zone alike, and the add-on
+   leaves it as it is when a zone starts — so a radio turned down for its stations plays Spotify
+   quietly too. After losing power a LARA starts at 50 %.
+7. When Spotify stops and `idle_timeout` passes, the add-on sends `strm-q`, which stops the
+   sound. The radio keeps showing the audio zone until somebody touches it; switching it back
    to the station list over port 61695 is **opt-in** (`park_on_zone_off`, off by default — see
    the note below).
 8. **The radio's own buttons:** only Spotify switches a radio into the audio zone — play and
@@ -90,11 +91,12 @@ The SlimProto port is 3483.
 | `groups` | `[]` | Your own extra devices for hand-picked sets of rooms, e.g. "Inside" = bathroom + living room. Name the radios the way they appear in Spotify; the "LARA " prefix and capitals do not matter. A group may also hold a single radio or all of them, and a radio may be in any number of groups — a second name for the same speakers is what switching relays by the chosen device needs ([docs/rele-podle-zony.md](docs/rele-podle-zony.md)). When groups overlap, the smaller one wins a shared radio. The name must not be taken by another device. Each group is a separate Spotify player running all the time (CPU, and up to `audio_cache_mb` of disk), so create only the ones you use. |
 | `lara_name_prefix` | `true` | Prefix names with "LARA " ("LARA Kitchen" vs. "Kitchen"). |
 | `scan_subnet` | empty | Subnet to sweep, e.g. `10.0.0`. Empty = the one HA lives in. |
-| `zone_volume` | `90` | Where the Spotify slider starts for each zone. `0` = leave it at full. Since 0.4.0 this sets the Spotify volume, not the radio's — the radio ignores volume sent over the network. |
-| `buffer_seconds` | `2.7` | How much audio the radio collects before the first sound. **Above about 2.6 it has no effect**: the radios start at about 60 KB however long they are told to wait (every session on two installs set to 4.0 did). It does not cure music that cuts out either. |
+| `zone_volume` | `90` | Where the Spotify slider starts for each zone. `0` = leave it at full. It sets the Spotify volume only; the radio's own level is left as it is and changes with the buttons on the radio. |
+| `buffer_seconds` | `2.7` | **No effect.** The radios (firmware 3.7.001) start playing at 64 KB whatever they are told; the option is kept only so saved settings stay valid. |
 | `idle_timeout` | `60` | Seconds of Spotify silence before the radio is released. **Do not set this low** — see the warning below. Under 45 the add-on warns you in the log. |
 | `control_mode` | `slimproto` | `slimproto` = control the LARA. `off` = discover and log only; for short diagnostic windows only, see below. |
-| `park_on_zone_off` | `false` | Off: when the music stops, only the stream is stopped and muted; the radio keeps showing the audio zone until somebody touches it. On: also switch the source back to the station list over port 61695. Read the note below before turning it on. |
+| `park_on_zone_off` | `false` | Off: when the music stops, only the stream is stopped; the radio keeps showing the audio zone until somebody touches it. On: also switch the source back to the station list over port 61695. Read the note below before turning it on. |
+| `stop_station_first` | `true` | When Spotify starts on a radio that is playing one of its own internet stations, first ask the radio what it is doing and send it Stop (two short commands on port 61695, no password). Replacing a playing station without a stop makes the radio go deaf after roughly 10 to 30 switches — see "Radios dropping out" below. Never delays the start by more than about a second. Off: the zone starts straight over the station, as before 0.6.0. |
 | `cli_port` | `9595` | LMS CLI port — must match "CLI port" in the LARA's configuration. |
 | `cli_username` / `cli_password` | empty | Login the LARA sends on the CLI. Leave empty if it has none. |
 | `lara_username` | `admin` | LARA user — only needed for `park_on_zone_off` (port 61695). |
@@ -136,21 +138,45 @@ shorter than that lag, the last seconds of whatever was playing are discarded. O
 customer reported that *no song ever finished*. **60 is a good value**, and the only cost is the
 zone lingering on the display a little longer after the music stops.
 
-## ⚠️ Radios locking up (open issue)
+## ⚠️ Radios dropping out or locking up
 
-At one three-radio site a LARA has locked up repeatedly, hard enough to need the mains pulled —
-buttons dead, web page dead, invisible on the network. **The cause is not identified.** What is
-known: it is one particular unit (the oldest hardware generation of the three), it happens
-**while the add-on is sending it nothing but the 5-second heartbeat**, and it follows somebody
-using the radio itself rather than anything we do during playback. Everything the add-on does
-that a normal Slim server would not is now either off by default (`park_on_zone_off`) or
-bounded, and since 0.4.2 the log reports whether a radio that drops off still answers on its
-web page — which is what tells a frozen unit from one that merely dropped its connection
-(since 0.5.15 only the web page is tried, plus what Home Assistant's own network stack knows
-about the radio's connections: whether it still acknowledges anything).
+LARAs (firmware 3.7.001) fail in **two different ways**, seen on several units, and the add-on's
+log tells them apart (since 0.6.0; from a reading of the firmware and every dropout at one
+three-radio site):
 
-If it happens to you: **before** pulling the mains, try a short press of the RESET pin and see
-whether `http://<radio-ip>` still loads — that answer is worth more than anything else. To take
+- **The radio goes deaf** — it keeps sending but receives nothing (most likely its small
+  network memory has filled up). It ends its audio-zone session by itself, its web page does not
+  load, but its buttons still work. It **comes back by itself after about 29 minutes.** The log
+  says *"it is restarting, or it has gone deaf"*.
+- **The radio freezes** — everything stops: buttons, display, network. The add-on closes the
+  session after 90 s of silence. Only **unplugging the power** brings it back. The log says
+  *"it has most likely frozen as a whole (or lost power)"*.
+
+**What makes a radio go deaf** (our own measurements on a real unit, December 2026): replacing
+**anything that is playing**, in either direction — picking another station while one plays,
+starting Spotify over a playing station, or starting a station over playing Spotify — costs the
+firmware a little memory each time, and after roughly 10 to 30 such switches the radio goes deaf
+until it restarts. Stopping first avoids it: 200 station switches, 73 Spotify starts and 91
+station starts over Spotify in a row, each with a Stop before it, without a single deaf radio.
+Since 0.6.0 the add-on stops a playing station before Spotify takes over
+(`stop_station_first`); the other direction is up to whoever is at the radio. So: **press Stop
+on the radio before every switch** — before picking another station, and before switching from
+Spotify to a station.
+
+**Recommended: switch on the radio's Network Watchdog** (in its LAN settings: checkbox, period
+30 s, count 3). It pings the router and restarts the radio when it gets no answer for about
+90–120 s — so a deaf radio is back in ~2 minutes instead of ~30. It does not help a frozen
+radio. Be aware that it also restarts healthy radios whenever the router is down for longer
+than about two minutes (and saving the LAN settings restarts the radio once).
+
+The add-on never answers either failure with retries or extra traffic; it only reports. (The one
+restart it does make is for a radio that says it is playing but has received nothing for 30 s
+while the music source is running — once, not again until sound has flowed.) Since
+0.4.2 the log says whether a radio that drops off still answers on its web page, and since
+0.5.15 what Home Assistant's own network stack knows about the radio's connections.
+
+If it happens to you: **before** pulling the mains, try a short press of the RESET pin — if it
+works, the radio had only gone deaf; if nothing happens, it had frozen. To take
 the radios completely out of the loop, un-tick "Audio zone function" in each radio's own web UI.
 Do **not** use `control_mode: off` for that: with the add-on's ports closed the radios retry
 them constantly (measured at ~40 fresh connections an hour against ~0.35 in normal operation),
@@ -172,6 +198,7 @@ it is `off` the radios never play, and the only sign of it is a warning in the l
   used to grow by 12 s an hour until the radio was dropped after 2 h 16 min. Since the
   add-on started sending at the radios' own pace, a three-radio site has held a steady
   buffer and zero backlog for hours, including a 2 h 41 min session.
-- 🔎 **Open:** the freeze above.
+- 🔎 **Open:** the radios' own dropouts and freezes above (a firmware matter; the log tells
+  which one it was).
 - Test tool that needs no add-on deployment:
   `python tools/zone_test.py <this-machine-ip> --proxy <mp3-stream-url>`

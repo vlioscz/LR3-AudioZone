@@ -88,6 +88,27 @@ STOP_ECHO_GRACE = 6.0
 # After an underrun the LARA stops playing but keeps the control connection, so `target` still
 # says "playing" and nothing ever re-pushes. Re-push, but not more often than this.
 REPUSH_COOLDOWN = 15.0
+# --- 0.6.0: a radio that says it plays but fetches nothing --------------------------------
+# After the source of its mount stalled for 15 s or more, a LARA can come out "playing" with an
+# empty buffer and nothing fetched (live radio, 2026-12-23: 5 of 5). Nothing else notices: it
+# reports play, so the underrun recovery never runs. If it has fetched nothing for this long,
+# still sends its STATs, and the mount's source is shown to be running, it is started ONCE more.
+SILENT_RESTART_AFTER = 30.0
+# Two readings of the mount's bytes in Icecast this far apart prove that its source runs: Icecast
+# refreshes the counter every 5 s. An older first reading is taken again.
+SOURCE_CHECK_SPAN = 6.0
+SOURCE_CHECK_STALE = 60.0
+# --- 0.6.0: stop the radio's own station before its zone starts ---------------------------
+# Replacing a station that is PLAYING costs this firmware a little memory each time; after
+# 10-28 such switches the radio stops receiving until it restarts. With Stop first, 200
+# switches and 73 zone starts went by without one (own measurements on a real unit,
+# 2026-12-23). Its control port answers two unauthenticated 6-byte commands we use — status
+# and Stop — and nothing else is ever sent there (other commands have frozen a radio).
+LARA_CTRL_PORT = 61695
+STATION_STATUS = 0x00
+STATION_STOP = 0x04
+STATION_TIMEOUT = 0.35      # per command, connect + answer; a LARA answers in ~35 ms
+STATION_STOP_SETTLE = 0.3   # after a Stop, before the zone's strm-q/strm-s (whole step ~1 s at most)
 # A zone change has to hold for this long before we act on it. Moving a Spotify session from a
 # radio's own device to "LARA All" leaves both librespots reporting "playing" for a moment, and
 # the specific-beats-group rule then picks the individual zone on one tick and the group on the
@@ -347,6 +368,9 @@ class Controller:
         # steady ~39 B/s and underruns every 26 minutes. See radio.liq.tpl for the evidence.
         self.samplerate = int(opt(cfg, "samplerate", 48000))
         self.park_on_off = bool(opt(cfg, "park_on_zone_off", False))
+        # Stop the radio's own station before its zone starts (0.6.0, default on). Two 6-byte
+        # commands on :61695 at most, and only when it is really playing a station.
+        self.stop_station_first = bool(opt(cfg, "stop_station_first", True))
         # MB of Spotify audio kept on disk per zone; 0 = none. It used to be a hard-coded 1 GB
         # *each*, so a four-zone site could put 4 GB of streamed music on the soldered eMMC of
         # an HA Green — constant writes, for a cache that only pays off when the same track is
@@ -365,6 +389,10 @@ class Controller:
         # 2.7 s = 64 KB at 192 kbps, the only threshold ever validated on hardware. 1.5 s
         # (36 KB) shipped from 0.2.1 to 0.3.5 and was never probed; the probe table in
         # CLAUDE.md records 20 KB underrunning within seconds.
+        # ⚠️ fw 3.7.001 reads neither `threshold` nor `autostart` from `strm-s`: it starts at
+        # a fixed 64 KB whatever we send (firmware read, 2026-12-22). So `buffer_seconds` does
+        # nothing on the radio at any value; it only still fills the `strm-s` field. Since
+        # 0.6.0 it no longer moves rate_match's target either (rate_target).
         self.buffer_seconds = max(0.2, float(opt(cfg, "buffer_seconds", 2.7)))
         self.buffer_kb = max(8, int(self.bitrate / 8 * self.buffer_seconds))
         # auto = whatever this release recommends, so that a later release can change the
@@ -394,7 +422,6 @@ class Controller:
         self._stall_seq: dict[str, int] = {}       # mac -> its STAT count when it stalled
         self._zone_pending: dict[str, tuple] = {}  # mac -> (mount it wants, since when)
         self._muzzle_warned_at = -1e9              # last control_mode=off nag
-        self.applied_volume: dict[str, int] = {}   # mac -> volume we last sent
         self.slim: SlimProtoServer | None = None
         self.cli: LmsCliServer | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -406,6 +433,10 @@ class Controller:
         self._source_from: dict[str, tuple] = {}   # mount -> (bytes read, when) at steady start
         self._mount_pushed_at: dict[str, float] = {}  # mount -> when a radio last joined it
         self._probes: set[asyncio.Task] = set()    # liveness probes in flight
+        self._starting: dict[str, str] = {}        # mac -> mount, its station being stopped first
+        self._start_tasks: set[asyncio.Task] = set()
+        self._silent_kicked: dict[str, float] = {}  # mac -> when we restarted it for silence
+        self._source_seen: dict[str, tuple] = {}    # mount -> (when, Icecast bytes read)
         self._events_save_failed = False
         self._reboot_pending: set[str] = set()   # reboots of radios not yet in the inventory
         self.radio_events = self.load_radio_events()   # drop/reboot counters per radio
@@ -778,11 +809,13 @@ class Controller:
     def rate_target(self, size: int) -> float:
         """Where to hold a radio's buffer: comfortably full, never quite full.
 
-        The start threshold is a floor so we never steer a radio below where it began; in
-        practice it does not bind, because this firmware starts at ~60 KB whatever it is told.
+        Until 0.6.0 `buffer_seconds` set a floor here; the radio never reads that setting
+        (it starts at 64 KB whatever it is told), and above ~4.2 s at 192 kbps the floor
+        pushed the target up towards a full buffer. Now only the radio's size decides — half
+        of it at the least, so a player with a small buffer (not a LARA: 131072 B) never gets
+        a target at or below zero.
         """
-        target = max(size - RATE_HEADROOM, self.buffer_kb * 1024 + 8192)
-        return min(target, size - 4096)
+        return min(max(size - RATE_HEADROOM, size // 2), size - 4096)
 
     def load_rates(self):
         """Start from what this site's radios taught us last time, not from the default.
@@ -1126,7 +1159,7 @@ class Controller:
         if self._loop:
             self._loop.create_task(self.tick())
 
-    async def probe_after_disconnect(self, mac: str, ip: str):
+    async def probe_after_disconnect(self, mac: str, ip: str, ended_by: str = ""):
         """Answer, in the log, the one question nobody has been able to answer by hand.
 
         Every freeze at site 5 ends the same way: the SlimProto session dies and some time
@@ -1139,6 +1172,15 @@ class Controller:
         against a device we otherwise heartbeat every 5 s. Each line also says what the kernel
         knows about the radio's CLI connection, which normally stays open through such a drop
         (tcpinfo.py: does it still acknowledge? — read, nothing sent).
+
+        A unit that does not answer has failed in one of two ways, and who ended the session
+        tells which (firmware read + every session end at site 5, 2026-12-22, ~90 %):
+        * it ended it itself (`ended_by == "radio"`), ~20 s after it last heard our heartbeat:
+          it has gone DEAF — still sending, receiving nothing (most likely its network memory
+          full). It comes back by itself after ~29 min, or in ~2 min with its Network Watchdog.
+        * we closed it after SESSION_SILENCE without a word (`"silence"`): it FROZE as a whole
+          (most likely waiting for ever on its decoder), or lost power. Only a power cycle.
+        Words only: nothing here reacts, retries or recovers.
         """
         if not ip:
             return
@@ -1156,10 +1198,22 @@ class Controller:
                 log.warning("LARA %s (%s) dropped its audio-zone session %.0fs ago but the unit "
                             "is alive — its web page answers. One task died, not the box.%s",
                             mac, ip, delay, tail)
+            elif ended_by == "radio":
+                log.warning("LARA %s (%s) answers nothing on :%d %.0fs after it ended its "
+                            "audio-zone session itself — it is restarting, or it has gone "
+                            "deaf (it still sends, but receives nothing). A deaf radio usually "
+                            "comes back by itself within ~30 min (~2 min with the Network "
+                            "Watchdog in its LAN settings); if not, it needs a power cycle.%s",
+                            mac, ip, WEB_PORT, delay, tail)
+            elif ended_by == "silence":
+                log.warning("LARA %s (%s) answers nothing on :%d %.0fs after its session "
+                            "went silent — it has most likely frozen as a whole (or lost "
+                            "power); only a power cycle brings it back.%s",
+                            mac, ip, WEB_PORT, delay, tail)
             else:
                 log.warning("LARA %s (%s) answers nothing on :%d %.0fs after its session "
-                            "dropped — the whole unit is wedged, not just the audio zone.%s",
-                            mac, ip, WEB_PORT, delay, tail)
+                            "dropped — not just the audio zone, the whole unit is "
+                            "unreachable.%s", mac, ip, WEB_PORT, delay, tail)
 
     def cli_socket(self, ip: str):
         """The socket of the radio's current LMS CLI connection, or None."""
@@ -1225,7 +1279,8 @@ class Controller:
         # of an otherwise clean stop — which is exactly the kind of noise that wastes an hour
         # the next time something real goes wrong.
         if self._loop and not self._stopping:
-            t = self._loop.create_task(self.probe_after_disconnect(player.mac, player.ip))
+            t = self._loop.create_task(self.probe_after_disconnect(
+                player.mac, player.ip, getattr(player, "ended_by", "")))
             self._probes.add(t)
             t.add_done_callback(self._probes.discard)
         self.target.pop(player.mac, None)
@@ -1234,6 +1289,7 @@ class Controller:
         self._stat_seen.pop(player.mac, None)
         self._blind.discard(player.mac)
         self._repushed_at.pop(player.mac, None)
+        self._silent_kicked.pop(player.mac, None)
         if self._loop and not self._stopping:
             self.count_event(player.mac, "drop")   # after the clean-up: it must never skip it
 
@@ -1352,38 +1408,103 @@ class Controller:
 
     # --- actions ---------------------------------------------------------------
     def initial_volume(self) -> int:
-        """Where the Spotify slider starts, which on this firmware IS the volume.
+        """Where the Spotify slider starts (`zone_volume`). 0 = full scale.
 
-        `zone_volume` used to reach only `audg`, the radio's hardware volume — and `audg` has
-        no audible effect on fw 3.7.001. So setting it to 50 changed nothing while the slider
-        sat at a hardcoded 100, which is exactly what a user reported. Feed it to librespot
-        instead, where the one working volume control lives. 0 keeps the old meaning of "do not
-        touch anything", which for the slider means full scale.
+        This is Spotify's half of the volume only. The radio's own level is left as it is when a
+        zone switches on (owner's decision, 2026-12-22): it has one level for its stations and
+        the zone alike, and its buttons change it through `SlimProtoServer.step_volume`. Up to
+        0.5.16 every zone start also sent `audg` — in the wrong scale, so it meant 100 %, and
+        the radio could stay at full volume for its own stations afterwards.
         """
         return 100 if self.volume <= 0 else min(100, self.volume)
 
-    def desired_volume(self) -> int | None:
-        """The level a radio is set to when its zone switches on. None = leave it alone.
+    async def route(self, key: str, mount: str, fresh: bool = True):
+        """Put a LARA into the audio zone and start it on the given mount.
 
-        Deliberately NOT tied to the Spotify slider: librespot applies that one in software,
-        so mirroring it into `audg` as well would attenuate twice. Two independent controls,
-        each in charge of one stage — the app's slider on the stream, the LARA's buttons
-        (via the LMS CLI) on the hardware.
+        `fresh`: the zone is really switching on (not a restart of one that is on). Then, with
+        `stop_station_first`, its own station is stopped first if it is playing one — in a task
+        of its own, so neither the loop nor the other radios of a group wait for it.
         """
-        return self.volume if self.volume > 0 else None
-
-    async def apply_volume(self, key: str):
-        """Set the starting level once per zone-on; afterwards the LARA's own buttons rule."""
-        vol = self.desired_volume()
-        if vol is None or self.applied_volume.get(key) == vol:
+        if self.target.get(key) == mount or not self.slim or key in self._starting:
             return
-        await self.slim.set_volume(key, vol)
-        self.applied_volume[key] = vol
-
-    async def route(self, key: str, mount: str):
-        """Put a LARA into the audio zone and start it on the given mount."""
-        if self.target.get(key) == mount or not self.slim:
+        ip = self.radios.get(key, {}).get("rec", {}).get("ip")
+        if (fresh and self.stop_station_first and self.target.get(key) is None and ip
+                and self.slim.players.get(key) is not None):
+            self._starting[key] = mount
+            t = asyncio.get_running_loop().create_task(self._start_after_station(key, mount))
+            self._start_tasks.add(t)
+            t.add_done_callback(self._start_tasks.discard)
             return
+        await self._push(key, mount)
+
+    async def _start_after_station(self, key: str, mount: str):
+        try:
+            try:
+                if await self.stop_station_if_playing(key):
+                    await asyncio.sleep(STATION_STOP_SETTLE)
+            except Exception:
+                log.exception("could not stop the station of %s — starting its zone anyway", key)
+            # Nothing else may have started it meanwhile (a reconnect, a recovery): then leave it.
+            if not self._stopping and self.target.get(key) is None:
+                await self._push(key, mount)
+        finally:
+            self._starting.pop(key, None)
+
+    async def station_command(self, ip: str, op: int) -> tuple[bool, bytes | None]:
+        """One 6-byte command on the radio's control port: (sent, its 6-byte answer or None).
+
+        Only STATION_STATUS and STATION_STOP, ever. A new connection per command, as the radio
+        expects; at most STATION_TIMEOUT to connect and as long again for the answer, one try.
+        The answer is the state BEFORE the command: byte 1 the source (0 = its stations,
+        3 = the audio zone), byte 5 playback (0 stopped, 1 playing, 2 loading, 3 connecting).
+        """
+        if op not in (STATION_STATUS, STATION_STOP):
+            raise ValueError(f"refusing to send command {op:#x} to a radio")
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, LARA_CTRL_PORT), STATION_TIMEOUT)
+        except (OSError, asyncio.TimeoutError):
+            return False, None
+        sent = False
+        try:
+            writer.write(bytes([0xFF, 0xFB, 0xFB, 0xCC, op, 0x00]))
+            await asyncio.wait_for(writer.drain(), STATION_TIMEOUT)
+            sent = True
+            data = await asyncio.wait_for(reader.read(64), STATION_TIMEOUT)
+        except (OSError, asyncio.TimeoutError):
+            data = b""
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        return sent, (data[:6] if len(data) >= 6 else None)
+
+    async def stop_station_if_playing(self, key: str) -> bool:
+        """Stop the radio's own station if it is playing one. True if a Stop was sent.
+
+        Asks first and stops only a station that is playing, loading or connecting — never
+        anything else. Any error or silence: give up and let the zone start as before.
+        """
+        ip = self.radios.get(key, {}).get("rec", {}).get("ip")
+        if not ip:
+            return False
+        _, state = await self.station_command(ip, STATION_STATUS)
+        if state is None or state[1] != 0 or state[5] not in (1, 2, 3):
+            return False
+        # The radio does NOT answer this Stop with a `stop` over the CLI (live radio, 73 cycles,
+        # 293 commands: that comes only when its source is switched from the zone to a station),
+        # so nothing here can be mistaken for its stop button.
+        sent, _ = await self.station_command(ip, STATION_STOP)
+        if not sent:
+            return False
+        rec = self.radios.get(key, {}).get("rec", {})
+        log.info("LARA %s (%s) was playing its own station — stopped it before starting the "
+                 "audio zone (replacing a playing station costs this firmware memory)",
+                 rec.get("name", key), ip)
+        return True
+
+    async def _push(self, key: str, mount: str):
         ok = await self.slim.push_stream(key, mount)
         if not ok:
             if key not in self._warned_offline:
@@ -1391,8 +1512,6 @@ class Controller:
                 log.info("LARA %s is not connected to SlimProto (:3483) yet — check that its "
                          "'Audio zone function' is enabled and points at %s", key, self.our_ip)
             return
-        self.applied_volume.pop(key, None)
-        await self.apply_volume(key)
         self.idle_since.pop(key, None)
         self.target[key] = mount
         # Every push starts the re-push cooldown, not just a recovery. Switching mounts sends
@@ -1410,7 +1529,7 @@ class Controller:
     async def zone_off(self, key: str):
         """Spotify is done — stop the stream and put the LARA back on its radio list.
 
-        SlimProto alone cannot finish the job: `strm-q` + `aude 0 0` only silences the unit,
+        SlimProto alone cannot finish the job: `strm-q` only silences the unit,
         which stays lit showing a dead audio zone. A source switch over 61695
         (`select_source(RADIO)` + `stop`) leaves the radio prepared but not playing instead.
 
@@ -1512,7 +1631,78 @@ class Controller:
         log.warning("LARA %s stopped playing on its own (underrun?) while /%s is still "
                     "streaming — it is still answering, so pushing it again", key, mount)
         self.target.pop(key, None)
-        await self.route(key, mount)
+        await self.route(key, mount, fresh=False)
+
+    def mount_source_read(self, mount: str) -> int | None:
+        """Bytes Icecast has read from this mount's source, or None (no source, no stats)."""
+        try:
+            req = urllib.request.Request(
+                f"http://localhost:{self.port}/admin/stats.xml",
+                headers={"Authorization": "Basic " + base64.b64encode(
+                    f"admin:{self.source_password}".encode()).decode()})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                root = ET.fromstring(r.read())
+        except Exception:
+            return None
+        for src in root.findall("source"):
+            if (src.get("mount") or "").lstrip("/") == mount:
+                el = src.find("total_bytes_read")
+                try:
+                    return int(el.text)
+                except (AttributeError, TypeError, ValueError):
+                    return None
+        return None
+
+    async def restart_if_silent(self, key: str, mount: str, now: float):
+        """Start a radio once more that says it plays but has fetched nothing for 30 s.
+
+        Only if it is still talking to us (a fresh STAT), the mount's source is shown to run
+        (its bytes in Icecast grew between two readings), and it has not been restarted for
+        this before without fetching since. Once, then not again until audio has flowed —
+        no loop, no shorter delays. Everything else is the underrun recovery's or nobody's.
+        """
+        p = self.slim.players.get(key) if self.slim else None
+        if p is None:
+            return
+        silent_since = getattr(p, "_rx_at", now)      # last byte, or the push if none since
+        if (p.mode != "play" or p.current_mount != mount
+                or now - silent_since < SILENT_RESTART_AFTER
+                or now - getattr(p, "in_buf_at", -1e9) > RATE_FRESH
+                or now - self._repushed_at.get(key, -1e9) < REPUSH_COOLDOWN):
+            return
+        kicked = self._silent_kicked.get(key)
+        if kicked is not None and getattr(p, "flowed_at", -1e9) <= kicked:
+            return                  # restarted for this already, and it has not fetched since
+        first = self._source_seen.get(mount)
+        if first is not None and now - first[0] < SOURCE_CHECK_SPAN:
+            return                  # one look at Icecast per SOURCE_CHECK_SPAN, not per tick
+        pushed = self._repushed_at.get(key, -1e9)
+        cur = await asyncio.to_thread(self.mount_source_read, mount)
+        # The world moves while Icecast is read: the radio's stop button (a hold, zone off), a
+        # disconnect or reconnect, another tick's push. Go on only if none of that happened —
+        # else this would start a zone somebody has just switched off, or start it twice.
+        if (self.target.get(key) != mount or key in self._held or key in self._starting
+                or (self.slim.players.get(key) if self.slim else None) is not p
+                or p.mode != "play" or p.current_mount != mount
+                or self._repushed_at.get(key, -1e9) != pushed):
+            return
+        if cur is None:
+            self._source_seen.pop(mount, None)
+            return
+        if first is None or now - first[0] > SOURCE_CHECK_STALE or cur < first[1]:
+            self._source_seen[mount] = (now, cur)
+            return
+        if cur == first[1]:
+            self._source_seen[mount] = (now, cur)   # the source is not running: nothing to do
+            return
+        self._source_seen.pop(mount, None)
+        self._silent_kicked[key] = now
+        self._repushed_at[key] = now
+        log.warning("LARA %s says it is playing /%s but has fetched nothing for %.0f s while the "
+                    "mount's source is running — starting it once more", key, mount,
+                    now - silent_since)
+        self.target.pop(key, None)
+        await self.route(key, mount, fresh=False)
 
     def update_now_playing(self, key: str, mount: str):
         """Keep the LARA's display on the current track rather than the zone name."""
@@ -1802,7 +1992,7 @@ class Controller:
                     self.idle_since.pop(key, None)
                     self.warn_if_blind(key, now)
                     await self.recover_if_stalled(key, mount, now)
-                    await self.apply_volume(key)
+                    await self.restart_if_silent(key, mount, now)
                     self.update_now_playing(key, mount)
             elif self.target.get(key):
                 started = self.idle_since.setdefault(key, now)
@@ -1917,6 +2107,8 @@ class Controller:
                                         on_disconnect=self.on_slim_disconnect,
                                         on_state=self.on_slim_state,
                                         ports_file=os.path.join(DATA_DIR, "source_ports.json")
+                                        if os.path.isdir(DATA_DIR) else None,
+                                        volumes_file=os.path.join(DATA_DIR, "volumes.json")
                                         if os.path.isdir(DATA_DIR) else None)
             self.slim.src_ports.on_reboot = self.note_reboot
             await self.slim.start()
@@ -1959,7 +2151,7 @@ class Controller:
             slug_task.cancel()
             if self.watchers:
                 self.watchers.close()
-            for t in list(self._probes):
+            for t in list(self._probes) + list(self._start_tasks):
                 t.cancel()
             if self.rate_match:
                 self.save_rates()

@@ -383,4 +383,75 @@ asyncio.run(wired())
 print("11) SlimProto judges at accept and logs ip:port; the CLI shares the tracker; a "
       "radio that hangs up before HELO still gets its verdict logged")
 
+
+# 12) 0.6.0: the CLI's boot sign (stop + its volume right after login). Site 5, 2026-12-11
+# 04:19:39: Obývák came back with volume=50 while the port said "no reboot" — it had burnt
+# ports against an unreachable HA and climbed past its old maximum. It was a reboot.
+p, c = new()
+counted = []
+p.on_reboot = counted.append
+slim(p, R, 51000)
+c.t += 3600
+m = slim(p, R, 51450)                       # higher: "no reboot" by the port
+assert "no reboot" in m, m
+c.t += 2                                    # the CLI logs in a moment after the HELO
+p.boot_sign(R, 51451)
+assert counted == [R], "the sign overrules the port, and is counted"
+c.t += 30
+m = p.connected(R, 51452, "SlimProto")
+assert "the same boot as the CLI connection from port 51451" in m, m
+assert counted == [R], "and the next connection is the same boot, not another one"
+# a reboot the port already caught is only confirmed, not counted twice
+c.t += 7200
+m = slim(p, R, 49153)
+assert "REBOOTED" in m and counted == [R, R], (m, counted)
+c.t += 3
+p.boot_sign(R, 49154)
+assert counted == [R, R], counted
+# ... but a sign long after that verdict is a new reboot
+c.t += 3600
+p.boot_sign(R, 49300)
+assert counted == [R, R, R], counted
+# an address never seen saying HELO is not a radio: nothing
+p.boot_sign("10.9.9.77", 49153)
+assert counted == [R, R, R], counted
+print("12) the CLI boot sign confirms a reboot, overrules a 'no reboot' port verdict, and is "
+      "counted once")
+
+# 12b) review of 0.6.0: the window is monotonic — NTP steps HA Green's wall clock right when a
+# power cut has rebooted the radios too — and a sign on the highest port keeps that connection's
+# time, so a SlimProto connection from just below it reads as the same boot.
+wall, mono = Clock(), Clock()
+p = SourcePorts(clock=wall, path=None, mono=mono)
+counted = []
+p.on_reboot = counted.append
+slim(p, R, 51000)
+wall.t += 3600; mono.t += 3600
+m = slim(p, R, 49153)
+assert "REBOOTED" in m and counted == [R], (m, counted)
+wall.t += 900; mono.t += 3                  # NTP steps the wall clock 15 min forward
+p.boot_sign(R, 49154)
+assert counted == [R], "a clock step must not make the same boot count twice"
+wall.t -= 2000; mono.t += 2                 # ... or backward
+p.boot_sign(R, 49155)
+assert counted == [R], counted
+
+wall, mono = Clock(), Clock()
+p = SourcePorts(clock=wall, path=None, mono=mono)
+counted = []
+p.on_reboot = counted.append
+slim(p, R, 51000)
+wall.t += 7200; mono.t += 7200
+m = p.connected(R, 51400, "CLI")            # CLI first, port climbed past the old maximum
+assert "no reboot" in m, m
+wall.t += 2; mono.t += 2
+p.boot_sign(R, 51400)
+assert counted == [R], counted
+wall.t += 1; mono.t += 1
+m = p.connected(R, 51399, "SlimProto")      # opened just before it, accepted after
+assert "the same boot as the CLI connection from port 51400" in m, m
+assert counted == [R], counted
+print("12b) the boot sign survives a stepped wall clock, and a connection opened just before "
+      "the CLI one is the same boot")
+
 print("\nALL OK")

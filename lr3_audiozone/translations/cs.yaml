@@ -89,16 +89,14 @@ configuration:
   zone_volume:
     name: Počáteční hlasitost (%)
     description: >-
-      Kde u každé zóny začíná posuvník hlasitosti v aplikaci Spotify. 0 = nechat naplno. Je to
-      jediná hlasitost, která něco dělá: firmware 3.7.001 hlasitost poslanou po síti ignoruje a
-      vlastní tlačítka rádia během přehrávání zóny jen ztlumí a obnoví.
+      Kde u každé zóny začíná posuvník hlasitosti v aplikaci Spotify. 0 = nechat naplno.
+      Vlastní hlasitost rádia addon nemění, ta se nastavuje tlačítky na rádiu a platí společně
+      pro stanice i audio zónu.
   buffer_seconds:
-    name: Jak dlouho si LARA načítá, než začne hrát (s)
+    name: Jak dlouho si LARA načítá, než začne hrát (s) — bez vlivu
     description: >-
-      Kolik zvuku si rádio nabere, než se ozve první tón — je to tedy zároveň doba, kterou po
-      stisku play čekáš. Nad zhruba 2,6 už to nedělá vůbec nic: rádia začnou hrát kolem 60 KB,
-      ať jim řekneme cokoli (tak začala každá relace na dvou instalacích nastavených na 4,0).
-      Vypadávající hudbu to nevyléčí — rádio si buffer během hraní doplní samo.
+      Nemá žádný vliv: rádia (firmware 3.7.001) začnou hrát při 64 KB, ať jim řekneme cokoli.
+      Zůstává jen kvůli tomu, aby uložená nastavení zůstala platná.
   idle_timeout:
     name: Vteřin ticha, než rádio opustí zónu
     description: >-
@@ -115,13 +113,22 @@ configuration:
   park_on_zone_off:
     name: Vracet rádio na seznam stanic (port 61695)
     description: >-
-      VYPNUTO (doporučeno): když hudba skončí, addon jen zastaví a ztlumí stream přes SlimProto.
+      VYPNUTO (doporučeno): když hudba skončí, addon jen zastaví stream přes SlimProto.
       Rádio zůstane ukazovat audio zónu, dokud se ho někdo nedotkne — neupravené, ale nezapisuje
       se nic do konfiguračního portu rádia. ZAPNUTO: addon navíc přepne zdroj zpět na seznam
       stanic přes port 61695, k čemuž potřebuje jméno a heslo do LARY. Tenhle přepis je jediná
       věc, kterou addon dělá a žádný Logitech server ji nedělá — a objevil se v sekvenci předtím,
       než dvě rádia u zákazníka zatuhla tak, že bylo nutné vytáhnout je ze zásuvky. Nechte
       vypnuté, dokud si nejste jistí, že to vaše rádia snesou.
+  stop_station_first:
+    name: Před Spotify zastavit stanici, kterou rádio hraje (port 61695)
+    description: >-
+      ZAPNUTO (doporučeno): když se Spotify spouští na rádiu, které hraje některou ze svých
+      internetových stanic, addon se ho nejdřív zeptá, co dělá, a jen v tom případě mu pošle
+      Stop — dva krátké povely na port 61695, bez hesla, nic jiného. Nahrazení hrající stanice
+      bez zastavení stojí tenhle firmware pokaždé kousek paměti; zhruba po 10 až 30 takových
+      přepnutí rádio přestane přijímat, dokud se nerestartuje. Start to nikdy nezdrží o víc než
+      asi vteřinu. VYPNUTO: zóna naběhne rovnou přes stanici, jako před 0.6.0.
   cli_port:
     name: LMS CLI port
     description: >-

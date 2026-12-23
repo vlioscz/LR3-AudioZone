@@ -145,7 +145,7 @@ async def main() -> int:
         elif cmd == "status":
             for m, p in slim.players.items():
                 log.info("%s power=%s mode=%s mount=%s vol=%d elapsed=%.1fs",
-                         m, p.powered, p.mode, p.current_mount, p.volume, p.elapsed)
+                         m, p.powered, p.mode, p.current_mount, p.shown_volume, p.elapsed)
         else:
             log.warning("unknown command %r", cmd)
 

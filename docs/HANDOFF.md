@@ -25,7 +25,7 @@ returns to its own station list.
 | Stop → back to station list | ✅ noticed in ~5 s, parked after `idle_timeout` |
 | Track title/artist on the display | ✅ |
 | LMS CLI on :9595 | ✅ the LARA really uses it |
-| Volume | ⚠️ Spotify slider only — the radio has no usable volume control (see §4) |
+| Volume | ✅ Spotify slider, and since 0.6.0 the radio's own + / − buttons (see §4) |
 | **Multi-radio** | ❓ **never run against two physical radios.** Logic covered by offline tests only |
 
 ---
@@ -81,9 +81,9 @@ identical but `ip=0` → fetched within a second.
 
 | field | value | why |
 |---|---|---|
-| `server_ip` | **0** | "use the control connection's IP". An explicit address is ignored. Fine for us — Icecast and SlimProto run on the same host. |
+| `server_ip` | **0** | 0 = "the slim-server address from the radio's own settings" (firmware read 2026-12-22; a non-zero address makes it read uninitialised memory). Fine for us — Icecast and SlimProto run on the same host. |
 | `autostart` | `'1'` | this fw does not take the direct-streaming variants `'2'`/`'3'` |
-| `threshold` | `buffer_seconds` × bitrate | the player reports a **131072 B** input buffer, so the old fixed 200 KB was unreachable; 20 KB underran within seconds |
+| `threshold` | `buffer_seconds` × bitrate | **not read** by fw 3.7.001 (nor `autostart`): it starts at a fixed 64 KB (firmware read 2026-12-22). So the July probes' differences between thresholds (20 KB underrunning) must have had another cause. |
 
 ### STAT frames are 51 bytes, not 53
 
@@ -114,7 +114,8 @@ login admin elkoep
 
 ### Leaving the zone: SlimProto alone only mutes
 
-`strm-q` + `aude 0 0` silences the unit but leaves it lit showing a dead audio zone. So
+`strm-q` silences the unit (the `aude 0 0` once sent with it did nothing — fw 3.7.001 does
+not know `aude`) but leaves it lit showing a dead audio zone. So
 `zone_off()` follows up over 61695 with `select_source(RADIO)` + `stop`, which lands it on the
 station list, prepared but not playing. **This is the only authenticated path in the add-on** —
 discovery, SlimProto and the CLI are all unauthenticated; this one needs
@@ -135,15 +136,18 @@ discovery, SlimProto and the CLI are all unauthenticated; this one needs
 
 ## 4. Decisions that should not be re-litigated
 
-**Volume lives in Spotify.** Three attempts; this is the end state.
+**Volume: Spotify's slider plus the radio's own buttons (0.6.0;
+CLAUDE.md "Volume" has the detail).**
 - `--volume-ctrl fixed` keeps the stream at full scale but **strips the Connect device of its
   volume capability**, so the slider vanishes from the app entirely. It is *not* "report volume
-  but don't apply it" — no stock librespot mixer does that.
-- The LARA's own volume buttons only **mute/unmute** while an audio zone plays, and `audg` has
-  no audible effect on this firmware's output. Answering `mixer volume` with `audg` changed
-  nothing. So there is no usable control on the radio to hand volume to.
-- ⇒ librespot's software volume (no flag), slider visible, single control. CLI volume values are
-  recorded as state and logged at INFO in case someone later decodes what those buttons send.
+  but don't apply it" — no stock librespot mixer does that. So librespot's software volume (no
+  flag) stays.
+- `audg` does work: the radio reads `old_gain` on the LMS 0–128 scale. Up to 0.5.16 we sent
+  0–65536, so every level from 1 % up came out as 100 % — which is why it looked dead.
+- In the zone the + / − buttons only send `mixer volume +5` / `-5` and wait for our `audg`.
+  Absolute values are the radio's reports and must never be answered (it would undo a mute).
+- The zone start never sets the radio's level (owner's decision, 2026-12-22): it is shared with
+  the radio's own stations.
 
 **No fallback radio.** The mount carries Spotify or silence. The silence exists only so the
 Icecast mount never dies — the LARA must be able to fetch it the instant `strm-s` arrives.
@@ -261,10 +265,7 @@ elapsed=8.5` — input buffer parked at the threshold is what "it is streaming f
 1. **Multi-radio on real hardware.** Never tested with two LARAs. Watch: CPU with N+1 MP3
    encoders on the HA Green, whether two radios stay in sync on the group mount, and the latency
    when a radio switches between its own zone and the group.
-2. **Volume scale.** We sent `audg` 30 and the LARA reported 50 back over the CLI, so its scale
-   is not ours. Moot while `audg` has no effect, but it is the loose end if that changes.
-3. **What the volume buttons actually send.** Now logged at INFO (`mixer volume`, `mixer muting`,
-   unhandled `mixer` verbs). If someone wants those buttons to work, the log is the evidence.
+2. ~~Volume scale~~ and 3. ~~what the volume buttons send~~ — both solved in 0.6.0, see §4.
 4. **librespot metadata variable names** are unverified for this build — the hook tries
    `NAME`/`TRACK_NAME`/`ITEM_NAME` and `ARTISTS`/`ARTIST`/`ALBUM_ARTISTS`. Titles do appear on the
    display, so at least one pair matches; if a future librespot changes them, that is where to look.

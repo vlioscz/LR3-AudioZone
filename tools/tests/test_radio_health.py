@@ -109,6 +109,37 @@ async def probe():
 asyncio.run(probe())
 print("2) the liveness probe opens :80 only and says what the kernel knows of the CLI socket")
 
+
+# 2b) 0.6.0: who ended the session tells the two failures apart (firmware read + site 5):
+# the radio ends it itself when it has gone deaf (back by itself in ~29 min), we end it after
+# 90 s of silence when it froze as a whole (power cycle). Words only.
+async def probe_kinds():
+    real = C.discovery.port_open
+    C.discovery.port_open = lambda ip, port, *a, **k: False
+    C.LIVENESS_PROBES = (0.0,)
+    try:
+        ctl = C.Controller({})
+        ctl.slim = type("S", (), {"players": {}})()
+        ctl.cli = None
+        out = {}
+        for by in ("radio", "silence", ""):
+            said.clear()
+            await ctl.probe_after_disconnect("02:00:00:00:00:04", "10.9.9.4", by)
+            out[by] = [s for s in said if "answers nothing on :80" in s]
+    finally:
+        C.discovery.port_open = real
+    assert len(out["radio"]) == 1 and "gone deaf" in out["radio"][0] \
+        and "~30 min" in out["radio"][0], out["radio"]
+    assert len(out["silence"]) == 1 and "frozen as a whole" in out["silence"][0] \
+        and "power cycle" in out["silence"][0], out["silence"]
+    assert len(out[""]) == 1 and "whole unit is unreachable" in out[""][0], out[""]
+    assert not any("wedged" in s for v in out.values() for s in v)
+
+
+asyncio.run(probe_kinds())
+print("2b) the probe line tells a deaf radio (it ended the session) from a frozen one "
+      "(silence)")
+
 # 3) drops and reboots are counted per radio, saved in /data and shown on its sensor
 d = tempfile.mkdtemp()
 C.DATA_DIR = d
@@ -193,6 +224,8 @@ async def radio_closes():
     logging.getLogger("lr3.slim").addHandler(G())
     srv = sp.SlimProtoServer("10.0.0.99")
     srv.src_ports = SourcePorts()
+    ended = []
+    srv.on_disconnect = lambda pl: ended.append(pl.ended_by)
     srv._server = await asyncio.start_server(srv._handle, "127.0.0.1", 0)
     port = srv._server.sockets[0].getsockname()[1]
     helo = (struct.pack("BB6s", 12, 0, bytes.fromhex("020000000004")) + bytes(26)
@@ -203,6 +236,12 @@ async def radio_closes():
         if srv.players:
             break
         await asyncio.sleep(0.05)
+    # Let the opening commands (sent FRAME_GAP apart since 0.6.0) arrive and be read first: Linux
+    # answers closing a socket with unread data by a reset, and this test is about a clean close.
+    while any(p._outbox for p in srv.players.values()):
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.02)
+    await asyncio.wait_for(r.read(4096), 2)
     w.close()
     for _ in range(50):
         if any("disconnected" in x for x in lines):
@@ -213,6 +252,7 @@ async def radio_closes():
     srv._server.close()
     line = [x for x in lines if "disconnected" in x][-1]
     assert line.startswith("LARA 02:00:00:00:00:04 disconnected — it closed the connection"), line
+    assert ended == ["radio"], ended            # what the probe line is chosen by (0.6.0)
     import socket as _s
     if hasattr(_s, "TCP_INFO"):                          # Linux: the kernel's view is on it
         assert "; TCP last ACK from it" in line, line

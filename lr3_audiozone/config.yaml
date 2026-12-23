@@ -1,6 +1,6 @@
 name: LR3 AudioZone
 slug: lr3_audiozone
-version: "0.5.16"
+version: "0.6.0"
 description: Spotify Connect → automatické přehrání na ELKO EP „LARA" přes Slim server (SlimProto + LMS CLI)
 url: https://github.com/vlioscz/LR3-AudioZone
 arch:
@@ -33,6 +33,7 @@ options:
   idle_timeout: 60
   control_mode: "slimproto"
   park_on_zone_off: false
+  stop_station_first: true
   cli_port: 9595
   cli_username: ""
   cli_password: ""
@@ -63,6 +64,7 @@ schema:
   idle_timeout: int(0,3600)
   control_mode: list(off|slimproto)
   park_on_zone_off: bool
+  stop_station_first: bool
   cli_port: int
   cli_username: str?
   cli_password: password?

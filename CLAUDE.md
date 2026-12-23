@@ -37,7 +37,34 @@ stable stream + Spotify Connect. This repo owns everything about **driving LARA 
 - ✅ **In daily production use since 0.3.x** at three installations, two of them with three
   radios. Everything below ("what has not run on hardware") is long since obsolete: the whole
   Spotify-driven loop, multi-radio, groups and the idle→off machine all run in the field.
-- **Current version 0.5.16** (raspotify 0.48.2 → 0.48.4 = librespot 0.8.0-99b6088: picking a
+- **Current version 0.6.0 (released 2026-12-23).** It merges two parallel
+  drafts of the firmware handover #2–#6 (0.5.17 in the main checkout, 0.6.0 in a worktree), so
+  0.5.17 was never released. In it: the volume scale and the radio's + / − buttons (see
+  "Volume"); `strm-q` before every start; every frame to a radio ≥ 50 ms after the previous one
+  and no `aude` (the radio runs only the first command of a packet); the probe line tells a deaf
+  radio from a frozen one; the CLI's "stop + volume right after login" counts as a reboot;
+  `buffer_seconds` has no effect and no longer moves `rate_target`. Volume, buttons, `strm-q`
+  and packets were checked on a real test radio (see "Live test radio").
+  Added 2026-12-23 from handover #8 (owner: "work it in, then check, test and release" —
+  code by the add-on session, check and live test by the live-test session, commit only after
+  its report): **A** `strm-q` before the underrun recovery's start too; **B** a radio that
+  says it plays but has fetched nothing for 30 s while its mount's source runs is started once
+  more (`restart_if_silent`); **C** `stop_station_first` — Stop the radio's own station over
+  :61695 before a fresh zone start. Details under "Why it happens", "The zombie state" and
+  "Device facts".
+  **Live-radio result before release** (live-test session, 2026-12-23, code from this
+  checkout): start over a playing station 8/8 (Stop sent each time, sound after 4.1–4.2 s
+  against 3.8–4.0 s without); 75 station → zone switches in a row with **no deaf radio**
+  (before: deaf after 28 and 18); source stalled 10–60 s → sound back by itself 9/9 (before:
+  0/5 from 15 s); underruns 6.5–9 s 12/12; radio ↔ group 19/19; option off 3/3, nothing sent;
+  the 0.3 s after Stop is enough; all 7 test suites on Windows and in a container.
+  **Known exceptions, unchanged:** a `stop` within `STOP_ECHO_GRACE` (6 s) after our OWN zone
+  switch-off is taken for the echo of our `strm-q` (one stop-button test of 8 hit exactly that,
+  as in 0.5.x); and the opposite direction — a person starting a station over a PLAYING zone —
+  loses memory just the same (measured afterwards: deaf after 13, 8, 12, 19 switches; with Stop
+  first 91 in a row fine), which the add-on does not cause and cannot prevent (README: "press
+  Stop before every switch").
+- **0.5.16** (raspotify 0.48.2 → 0.48.4 = librespot 0.8.0-99b6088: picking a
   song in a playlist no longer plays the first one, librespot #1795; flags and the onevent
   hook unchanged, only `--enable-device-auth` added, and the `Loading <…>` log line gained
   `from <artists>`. **Still open:** ~1.3 % of songs stop mid-way and are skipped —
@@ -139,9 +166,11 @@ so playing to a radio's own device pulls it out of a group session without touch
 A LARA that dials in on :3483 is **added to the inventory even if the scan never saw it**
 (`on_slim_connect`), so the add-on works on networks that eat broadcasts.
 
-- Spotify active → `slim.push_stream(mac, "default")`: `aude 1 1` (power on) + `strm-s` to
-  `http://<our_ip>:<port>/default` + `audg`.
-- Spotify idle for `idle_timeout` s → `zone_off()`: `strm-q` + `aude 0 0`, and — **only if
+- Spotify active → `slim.push_stream(mac, "default")`: `strm-s` to
+  `http://<our_ip>:<port>/default` (preceded by `strm-q`, see "Switching a playing radio"). Until 0.5.16
+  also `aude 1 1` and an `audg`; this firmware does not know `aude`, and the `audg` set the
+  radio to full volume (see "Volume").
+- Spotify idle for `idle_timeout` s → `zone_off()`: `strm-q` (power off is state only), and — **only if
   `park_on_zone_off` is on, which it is not by default since 0.3.6** — `select_source(RADIO)`
   + `stop` over 61695 (`laradev.park_on_radio`). SlimProto alone only **mutes**, so the unit
   stays lit showing a dead audio zone; parking it on the station list is what a person walking
@@ -169,8 +198,19 @@ What the add-on took from them, and keeps:
   `Controller._stall_seq`). Since 0.4.2 every session drop is followed by a liveness probe
   (5/30/120 s), so the log itself says whether the unit was still alive — since 0.5.15 on :80
   only: in 40 probes at site 5 :61695 never once answered differently. What still touches
-  :61695: the discovery sweep once per add-on start, and `park_on_zone_off` if someone turns
-  it on.
+  :61695: the discovery sweep once per add-on start, `park_on_zone_off` if someone turns
+  it on, and since 0.6.0 `stop_station_first` (on by default, owner's decision 2026-12-23):
+  before a zone **really switches on** (no `target` yet — not on a mount switch, not on a
+  recovery), one unauthenticated status query `FF FB FB CC 00 00` and, only if the answer says
+  "own stations" (byte 1 = 0) and playing/loading/connecting (byte 5 = 1–3), one Stop
+  `FF FB FB CC 04 00`. New connection per command, `STATION_TIMEOUT` 0.35 s each, one try,
+  then the zone starts regardless (≤ ~1 s, in its own task — the loop and a group's other
+  radios never wait). **Never any other command there**: "next station" (0x0A) froze a radio
+  solid on the first try. `station_command` refuses anything but 0x00 and 0x04.
+- The firmware read (2026-12-22) splits the failures into two kinds seen on several units — a
+  radio that goes **deaf** (ends the session itself, back by itself in ~29 min) and one that
+  **freezes** (silent, power cycle) — and since 0.6.0 the probe line names which (see
+  "Device facts"). Still words only.
 - Since 0.5.15 the log says **whether a failing radio still acknowledges at TCP level**
   (`tcpinfo.py`, Linux TCP_INFO, read from the kernel, nothing sent): on the "disconnected"
   line when the radio ends the session itself (every ~29-minute outage at site 5 began that
@@ -368,7 +408,11 @@ flowing past the watcher's close: at exactly the rate, or with the data ending i
 last window, a busy Windows box read a second slow stretch (flaky since 0.5.13).
 
 **The radios' rate is per session, not per radio** (site 5, same log): KP2 settled at −3250
-on 10-11 and at −1350 on 10-12, both with a steady 109 KB buffer; Obývák −3250 on 10-13. The
+on 10-11 and at −1350 on 10-12, both with a steady 109 KB buffer; Obývák −3250 on 10-13.
+Firmware session, 2026-12-22: at site 5 these are **two values**, not a spread — 40 of 43
+sessions ≈ −3 280 ppm, 3 ≈ −1 310 ppm — and the second holds after a reboot until the radio
+has played one of its own stations (~85 %). (So the zone clock is not always the same; the
+firmware session's 2026-12-14 "the zone always runs at SC_FREQ 1067" is retracted.) The
 loop copes (it steers by the buffer; the learned base is only a starting point). The one
 consequence: on a shared mount radios ~2000 ppm apart leave the slower one ~45 B/s of surplus
 in Icecast — its 512 KB queue fills in ~3 h of continuous group play, then that radio is
@@ -560,10 +604,26 @@ saw a stopped radio with a fresh STAT and pushed again ~3 s after every switch (
 switches in the colleague's log). Since 0.5.0 **every** push in `route()` starts
 `REPUSH_COOLDOWN`, and the stall's STAT count is noted even inside the cooldown.
 
-A re-push of the **same** mount (the underrun recovery) deliberately does *not* send `strm-q` —
-that path should not get more aggressive. If the zombie state ever reappears, note that a plain
-re-push never cleared it while a push to a *different* mount did within two seconds, so adding
-the terminate there is the next thing to try.
+**Why it happens, and the 0.6.0 rule (real radio, 2026-12-22).** The radio opens a new stream only
+once its zone state is "stopped". Only `strm-q`, an underrun or the end of the SlimProto session
+sets that — walking over to its own station does not. `strm-s` without it is accepted (STMc,
+`elapsed` runs) and nothing is fetched, for ever; a `strm-q` releases the waiting `strm-s` within
+0.2 s. That is the "zombie state". So since 0.6.0 `strm-q` goes before **every** start —
+including, since the 0.6.0 review, the underrun recovery. The first 0.6.0 left the recovery out
+("that radio is stopped already"), and the live radio proved it wrong (2026-12-23): `STMu`, the
+source came back, the radio was already fetching again on its OLD connection, our bare `strm-s`
+landed in that and left it "playing" with `in_buf=0` and nothing fetched until Spotify was
+paused. The STMf our own `strm-q` brings is swallowed (`_flush_due`), so the mode stays `play`
+and the 30 s stall warning covers every start; read as "stopped", it had a slow start (low
+bitrate) re-pushed every 15 s. `_flush_due` is a timestamp valid for `FLUSH_ANSWER` (5 s): a
+radio that is really stopped may never answer the `strm-q`, and an excuse kept for ever would
+swallow its next real stop. That `strm-q` followed at once by `strm-s` brings no CLI `stop`
+(live radio: none in 73 starts), so no guard is needed for it.
+
+**One command per TCP packet.** The radio runs the first command in a packet and drops the rest
+(7 of 7 on a real radio; 12 of 12 obeyed when sent as separate packets). `_send` therefore queues
+and leaves `FRAME_GAP` (50 ms) between frames without blocking the caller — a group's radios must
+start together. The firmware knows only `strm` and `audg`; `aude`/`vers`/`setd` are ignored.
 
 ## Group → individual transitions (open, 2026-10-02)
 
@@ -595,6 +655,20 @@ sat like that for **4875 s** in this log. A re-push **to the same mount does not
 one thing that did was a push to a *different* mount (the group zone), after which all three
 fetched again within two seconds. This is what a user reports as "it played all morning and now
 it will not pick up Spotify". Without 0.3.8's stall warning it is completely invisible.
+Explained since (real radio, 2026-12-23): a `strm-s` without `strm-q` into a radio that is still
+— or again — on a stream; fixed at the source by `strm-q` before every start. **And the 0.6.0
+safety net (`Controller.restart_if_silent`):** after a source outage of 15 s or more the radio
+came back "playing" with nothing fetched 5 of 5 times, because the recovery start arrived while
+the source still stood and afterwards the add-on saw `mode=play`. Now a radio that reports
+`play`, still sends STATs (`in_buf_at` within `RATE_FRESH`), has fetched nothing for
+`SILENT_RESTART_AFTER` (30 s) and whose mount's source is shown to run (Icecast's
+`total_bytes_read` grew between two looks ≥ `SOURCE_CHECK_SPAN` 6 s apart — one look per span,
+not per tick) is started **once** more (`strm-q` + `strm-s`, `route(fresh=False)`). Not again
+until bytes have flowed (`Player.flowed_at`, set only when `bytes_rx` grows — a push resets
+`_rx_at` but not this) — no loop, no shorter delay. Unreadable stats: nothing happens. The
+Icecast read runs in a thread, so afterwards it re-checks that nothing moved meanwhile (same
+`target`, same `Player`, still `play`, no hold, no start in flight, no other push) — else a stop
+button pressed in that second would be undone (review of 0.6.0, round 1).
 
 ⚠️ **Underruns are the thing to fix, not the recovery.** 54 in one month at that site, 52 of
 them on the single radio in daily use, and they are *not* tied to track boundaries or cache
@@ -612,7 +686,9 @@ zone function"** on each device; `off` is for a short diagnostic window only.
 
 ⚠️ Do **not** "fix" this by adding retries, shortening cooldowns or making recovery more
 aggressive: every extra attempt asks a device that is visibly running out of sockets for
-another one. Do not blind-write anything else over 61695.
+another one. Do not blind-write anything else over 61695. (0.6.0's single silent-radio restart
+and its station Stop are bounded exceptions the owner decided on with evidence from a live
+radio — one each, never repeated in a loop.)
 
 ## Home Assistant sensors (0.5.0)
 
@@ -652,7 +728,8 @@ Facts checked against Supervisor/Core source on 2026-10-12, so they are not re-r
 
 **Not** an integration, by decision (2026-10-09): someone else has already made a LARA
 integration, and anyone playing from Spotify does not need one. Control of the radio from HA
-would also mean traffic on :61695, the port we stopped writing to because of the freezes.
+would also mean traffic on :61695, the port we stopped writing to because of the freezes
+(the 0.6.0 station Stop is the one, narrow exception).
 
 ## Spotify availability (`spotify_remote_access`, 0.3.5)
 
@@ -685,21 +762,30 @@ from mobile data. Facts established from the librespot 0.8.0 source, against ear
 Login and audio cache are deliberately separate dirs (`--system-cache` vs `--cache`) so
 releasing a login does not discard up to 1 GB of audio per zone.
 
-**Volume lives in Spotify** — librespot's software volume, i.e. **no** `--volume-ctrl` flag.
-One control, because two stages mean the sound can be turned down in two places and nobody can
-tell which. This took three attempts; the history is here so it is not re-litigated:
-- `--volume-ctrl fixed` (0.2.1–0.3.2) keeps the stream at full scale, but it also **strips the
-  Connect device of its volume capability**, so the slider disappears from the Spotify app
-  entirely. It is not "report volume but don't apply it" — no stock librespot mixer does that,
-  which is why "the Spotify slider drives the LARA's hardware volume" is **not buildable**.
-- Driving the LARA's hardware volume instead does not work either: on fw 3.7.001 its volume
-  buttons only **mute/unmute** while an audio zone plays, and `audg` has no audible effect on
-  the output. Answering `<mac> mixer volume <n>` with `audg` (0.3.2) changed nothing. So the
-  CLI value is recorded as state only, and logged at INFO — if we ever learn what those buttons
-  really send, that log is the evidence.
-- `zone_volume` still sends one `audg` when the zone switches on (`0` = never touch it). On this
-  firmware that appears to be a no-op; it is kept because it is the only hardware-level hook we
-  have and it costs one packet.
+**Volume (0.6.0, measured on a real radio 2026-12-22): Spotify's slider plus the radio's own
++ / − buttons.** librespot keeps its software volume, i.e. **no** `--volume-ctrl` flag:
+`--volume-ctrl fixed` (0.2.1–0.3.2) strips the Connect device of its volume capability and the
+slider disappears from the Spotify app. The radio's side:
+- `audg` works. The radio reads only `old_gain` (frame bytes 6–9), on the LMS 0–128 scale
+  (`_OLD_GAIN`, one entry per 5 %); `new_gain` only as zero = mute. Up to 0.5.16 we sent 0–65536,
+  so anything from 1 % up was 100 % — "30 %" lit all 7 bars on the display, in the right scale
+  2. That is the whole reason `audg` was written off as dead and the 0.3.2 answer "failed".
+- In the zone the buttons change nothing by themselves: they send `mixer volume +5` / `-5` and
+  wait for our `audg` (`step_volume`). An **absolute** value is a report and is never answered.
+  Mute reports 0, unmute the real level — hence `Player.muted`.
+- The radio reports its level when it *enters* the zone from another source and after a reboot,
+  not when it was in the zone already (a zone switched off stays "in the zone"). So the last
+  level is kept in `/data/volumes.json`; unknown counts as 50 %, the radio's boot default.
+  After a reboot the report can arrive before the HELO; it is then recorded by MAC.
+- **A zone start never sets the level** (owner's decision, 2026-12-22): it is one level, shared
+  with the radio's own stations. `zone_volume` only places the Spotify slider. Do not put an
+  `audg` back into the connect or start path.
+- 5 % is 3.5 dB (measured on LINE OUT, 2026-12-23), so 50 % is 35 dB below full. "Spotify is quiet since 0.6.0" = the radio's level.
+- `audg` is taken only in the audio zone — also after the zone was switched off, while the radio
+  still stands in it (real radio, 2026-12-23) — and brings no report back, so there is no loop to fear.
+- Rejected (owner, 2026-12-22): 100 % at every zone start and the old level restored after. More
+  packets, and a source switched on the radio itself would leave its stations at 100 % — which
+  0.5.16 already did 2 times in 8 at site 5.
 
 ⚠️ **The event hook writes only playback events into `spotify_state_*` (allowlist, 0.5.3)**:
 `playing|paused|stopped|loading|preloading|started|changed|track_changed|end_of_track|
@@ -736,8 +822,10 @@ and a late echo could kill a zone that had already restarted.
 
 **Latency** is a stack of buffers; keep them in mind before adding another:
 Liquidsoap `input.external` (0.4 s) → mp3 encode → Icecast burst (**0**, `burst-on-connect 0`) →
-the LARA's own `threshold` (`buffer_seconds` × bitrate, default 1.5 s). That last one dominates —
-it was a fixed 64 KB (2.7 s at 192 kbps) and total lag ran ~4.5 s.
+the LARA's own start threshold. That last one dominates: **a fixed 64 KB** (2.7 s at 192 kbps)
+— fw 3.7.001 reads neither `threshold` nor `autostart` from `strm-s` (firmware read
+2026-12-22), so `buffer_seconds` changes nothing on the radio at any value (since 0.6.0 it no
+longer moves `rate_target` either; above ~4.2 s it used to push the target towards full).
 - The LARA's own buttons arrive over the LMS CLI (`play`/`stop`/`power`/`button`). Since 0.5.4
   only `stop`/`power_off` act (`Controller.on_cli_command`: zone off + hold while that Spotify
   session lasts); `play`/`power_on` are logged and ignored — they also arrive while the radio
@@ -789,12 +877,20 @@ which is why earlier sessions saw the zone light up yet stay silent.
 
 | field | value | why |
 |---|---|---|
-| `server_ip` | **0** | **The fix.** A LARA ignores an explicit address and only fetches when told "use the control connection's IP". Probe B (`autostart=1, thr=20, ip=ours`) failed, C (identical but `ip=0`) fetched instantly. |
-| `autostart` | `'1'` | This fw does not take the "direct streaming" variants `'2'`/`'3'`. |
-| `threshold` | `64` (KB) | The player reports a 131072 B input buffer, so the old `200` was unreachable. `20` underran (`STMu`) within seconds; 64 KB (~2.7 s @192 kbps) holds steady. |
+| `server_ip` | **0** | **The fix.** 0 means "the slim-server address from the radio's own settings" (not "the control connection's IP", as we thought); a non-zero address is a firmware bug — it reads uninitialised memory (firmware read 2026-12-22). Probe B (`autostart=1, thr=20, ip=ours`) failed, C (identical but `ip=0`) fetched instantly. |
+| `autostart` | `'1'` | **Not read** by this fw (firmware read 2026-12-22). |
+| `threshold` | `64` (KB) | **Not read** either: the radio always starts at > 64 KB. The July probes' "20 underran within seconds" must have had another cause. The player's input buffer is 131072 B. |
 
 Verified: 60 s continuous play, `bytes_rx` 1.46 MB, `in_buf` steady ~62 KB, zero underruns; `strm-q`
-+ `aude 0 0` closes the audio connection (`STMf`) and the LARA stays off.
+closes the audio connection (`STMf`) and the LARA stays off (the `aude 0 0` sent with it did
+nothing: this firmware does not know `aude`).
+
+**This firmware knows only `strm` and `audg`, and executes only the FIRST command of each TCP
+segment** (firmware read 2026-12-22, `FUN_0003dea4`/`FUN_0003db30`; `aude`, `vers`, `setd`
+appear nowhere in the image). Linux can merge two small writes into one segment even with
+TCP_NODELAY (autocorking; merging on retransmission), hence `FRAME_GAP` — see "Switching a
+playing radio" for how frames leave. Field value small (~10 %: of 113 zone starts at site 5 one
+fetched nothing, and that has another explanation too).
 
 ### Real-device findings (fw 3.7.001) — already applied in code
 
@@ -802,8 +898,8 @@ Verified: 60 s continuous play, `bytes_rx` 1.46 MB, `in_buf` steady ~62 KB, zero
   finds the first long printable run (`re.search(rb"[ -~]{8,}", data[8:])`) instead of a fixed offset.
 - **Status/stations `d[10]`**: this fw returns `d[10]==1` where the reference lib expects `0`;
   `parse_status_reply`/`parse_stations_reply` no longer match on `d[10]` (payload offsets unchanged).
-- **Minimal listener drops the player after ~17 s** — the full handshake (`vers`/`setd`/`aude`/`audg`)
-  **plus the `strm-t` heartbeat** in `slimproto.py` is required to hold the connection.
+- **Minimal listener drops the player after ~17 s** — the `strm-t` heartbeat holds the connection
+  (20 s timer in the radio). The `vers`/`setd`/`aude` handshake is not needed (real radio, 2026-12-22).
 - **STAT frames are 51 bytes, not 53** — this fw omits the trailing `error_code`. `_on_stat` tries
   the long layout, then the short one. (`elapsed_seconds` is field 11, `elapsed_ms` field 13.)
 - **The only other frame it sends is `SETD`, and it carries the radio's own name** (0.4.9's
@@ -816,8 +912,9 @@ Verified: 60 s continuous play, `bytes_rx` 1.46 MB, `in_buf` steady ~62 KB, zero
   05:27:26 LARA 2c:6a:6f:10:3a:ce sends b'SETD' frames (16 B)   "LARA Obývák"       (11, cp1250)
   ```
 
-  The payload lengths differ by exactly the differences between the three names, so it is the
-  answer to our `setd 0x00` (player name) — currently dropped on the floor. Worth wiring up:
+  The payload lengths differ by exactly the differences between the three names. It is **not**
+  an answer to our `setd 0x00` (this firmware does not know `setd`): the radio sends it by
+  itself after connecting (firmware read 2026-12-22). Currently dropped on the floor. Worth wiring up:
   it is a **second, scan-free source of the user-assigned name**, which today only the TCP
   61695 sweep provides. That would name a radio that dials in on :3483 without having been
   discovered (the "it follows LARA All but gets no device until you restart" case, and the one
@@ -826,19 +923,30 @@ Verified: 60 s continuous play, `bytes_rx` 1.46 MB, `in_buf` steady ~62 KB, zero
   healthy session it appears once and never again.
 - **The LARA does open the LMS CLI connection on :9595** — confirmed, open question #4 answered.
   Observed session, verbatim: `login admin elkoep` → `<mac> artist ?` → `<mac> stop` →
-  `<mac> mixer volume 95` → then `<mac> playlist tracks ?` **while it is playing**, roughly every
-  5 s, plus `artist ?` / `current_title ?`. It **never sends `listen 1`** — this fw polls rather
+  `<mac> mixer volume 95` → then `<mac> playlist tracks ?` roughly every 5 s **while it is in
+  audio-zone mode, playing or not** (firmware read 2026-12-22 — so these polls are no proof
+  that anything plays), plus `artist ?` / `current_title ?`. It **never sends `listen 1`** — this fw polls rather
   than subscribing, so `LmsCliServer.notify()` is dead weight here (kept for other firmware).
   - ⚠️ **It goes completely quiet when it is not playing** — "every 5 s forever" was wrong and
     0.3.6 believed it, closing any connection silent for 120 s. Every radio then reopened one
     every two minutes (280 closes / 283 opens in 4 h at a customer's site), burning source ports
     in the same shape as the runaway that preceded a freeze. **Never put an idle timeout on a
     CLI connection.** Close a connection only when the same host opens a replacement.
-  - That `stop` right after login is **state sync, not a button press**. Acting on it made the
+  - That `stop` right after login is **not a button press**. Acting on it made the
     controller flap (push → "stop" → power off → next tick pushes again), hence `HANDSHAKE_GRACE`.
-  - `mixer volume <n>` is the LARA reporting its own knob. It is recorded as state; echoing an
-    `audg` back would fight the knob.
-  - It opens a **new** CLI connection on every reconnect without closing the old one.
+    **It is a restart sign** (firmware read 2026-12-22, flag 0x100001d2 set at boot, cleared
+    once sent): `stop` + the absolute `mixer volume <n>` right after login come only on the
+    first login after a (re)start, never on a plain reconnect. Site 5: with 17 of 23
+    port-detected reboots; of 88 "no reboot" connections only one had it — Obývák
+    2026-12-11 04:19:39, volume=50 (the boot default), the other two radios rebooted the same
+    minute: a reboot the port missed (it had burnt ports against an unreachable HA and climbed
+    past its old maximum). Since 0.6.0 `lmscli._boot_sign` → `SourcePorts.boot_sign` logs it
+    and counts the reboot unless the port did within 120 s. Its absence proves nothing.
+  - `mixer volume <n>` is the LARA reporting its level (recorded, never answered);
+    `mixer volume +5`/`-5` are its buttons and need an `audg` back — see "Volume".
+  - It opens a **new** CLI connection without closing the old one — after a failed write
+    (firmware read). If we then close the old one, the radio may close the **new** one with an
+    error and open another within 5 s (seen once, 2026-11-11 22:19:14). Harmless; left as is.
 
 ### Pointing a LARA at us (the required device-side config)
 
@@ -868,16 +976,60 @@ Enable **"Audio zone function"** and set the slim-server IP = HA. Two ways:
   74 in a later 18.6 days; a reconnect is always instant. `http://icecast8.play.cz/cro1-128.mp3`
   (82.99.175.137, Icecast 2.4.4, same operator) had none. No other official Radiožurnál MP3
   source exists.
-- **Network Watchdog** in the LAN settings: checkbox, Period 30 s, Count 3 (≈ 90 s); what it
-  checks is undocumented (gateway ping is a guess). Saving LAN settings restarts the radio.
+- **Network Watchdog** in the LAN settings: checkbox, Period 30 s, Count 3. It **pings the
+  gateway** (firmware read, 99 %) and restarts the radio after ~90–120 s without an answer —
+  so it also restarts healthy radios when the router is down that long. Saving LAN settings
+  restarts the radio. Recommended in the README since 0.6.0: it brings a deaf radio (below)
+  back in ~2 min instead of ~29; it does nothing for a frozen one.
 - **Two decoder clocks (global site-5 analysis, 2026-12-09, firmware read + field).** Playing
   its own stations the LARA regulates the VS10xx clock by how full its 128 KB ring is (it
-  settles around 65–69 %), so it follows whatever rate the server delivers within roughly
-  −13 000…+6 500 ppm — a relay that keeps the ring full drives it to +8 200 ppm. In the audio
-  zone (SlimProto) that regulator does **not** run: the clock is fixed, which is exactly why
-  we measured +1 640 ppm at 44.1 kHz and −3 250 ppm at 48 kHz regardless of fill, and why
-  the zone needs `rate_match`. A full ring does not overwrite unread data (the TCP receive
-  path refuses what does not fit).
+  settles around 65–69 %), so it follows whatever rate the server delivers. **Confirmed on a
+  real radio** by the site-5 relay experiment (2026-12-11/12, 3 sessions: probes "to full"
+  at 150 s / +600 s / +1 800 s left 47.4/42.8/47.9, 48.4/43.5/48.6, 47.7/42.2/48.4 KB below
+  full — the regulator's 48 / 43–44 / 47 predicted, a fixed clock would not). Its range
+  against real time is **~−9 670…+8 205 ppm** (SC_FREQ 1102…1047; the top step matches the
+  +8 205 a relay that kept the ring full measured, to 0.2 ppm). In the audio zone (SlimProto)
+  that regulator does **not** run: the clock is fixed for the session, which is why we
+  measured +1 640 ppm at 44.1 kHz and −3 250 ppm at 48 kHz regardless of fill, and why the
+  zone needs `rate_match` (at 48 kHz it takes one of two values, see "per session" above).
+  A full ring does not overwrite unread data (the TCP receive path refuses what does not fit).
+- **Two different failures, told apart by the log since 0.6.0** (firmware session,
+  `firmware/PRO-ADDON.md` #5, every session end at site 5 sorted, seen on several units):
+
+  | | goes DEAF | FREEZES |
+  |---|---|---|
+  | who ends SlimProto | the radio, ~20 s after the last `strm-t` it heard | we do, after 90 s of silence |
+  | buttons | work | dead |
+  | back | by itself after ~29 min (~2 min with Network Watchdog) | power cycle only |
+  | likely cause | network memory full (~60 %) | waiting without a timeout, probably on the decoder (~60 %) |
+
+  `Player.ended_by` ("radio"/"silence") picks the probe line's wording when :80 is silent.
+  A short RESET press is probably read by the main loop (~75 %): it works on a deaf radio,
+  not on a frozen one. Words only — nothing reacts or recovers.
+- **What makes a radio go deaf: replacing anything that is PLAYING, in both directions** (own
+  measurements on a real unit, 2026-12-23, ~92–95 %). Picking another station while one plays,
+  starting the audio zone over a playing station, or starting a station over a playing zone
+  costs the firmware a little memory each time; the radio goes deaf until it restarts after
+  10–28 station→station/zone switches, and after 13, 8, 12, 19 zone→station switches (watchdog
+  restarts after 85–90 s in the test). With a Stop first: 120 + 80 station switches, 73 zone
+  starts and 91 zone→station switches in a row without one. Commands, web requests and the zone
+  itself do not cost memory (5 × 66 s of load, 150 commands: nothing). Hence
+  `stop_station_first` (0.6.0) for the one direction the add-on causes; the other (a person
+  starting a station over Spotify) it cannot influence — the README tells people to press Stop
+  on the radio before every switch. The radio does **not** answer our Stop with a CLI `stop` (live
+  radio, 73 cycles, 293 commands: a CLI `stop` came only when the source was switched from the
+  zone to a station, `0C 01`), so there is no echo guard and the radio's stop button keeps
+  working in the zone right after such a start (test 62).
+- **"Alive but deaf" = the lwIP heap (firmware G4, ~70–75 %).** No pbuf pool: every pbuf, PCB
+  and segment comes from one ~20 KB lwIP heap (MEM_SIZE 0x5000). The Ethernet RX refill (a
+  6-slot ring of 1 536 B PBUF_RAM) stops when the heap is full, so frames are dropped silently
+  while TX goes on. The MAXRTX abort below frees the heap, which is why RX returns without a
+  reboot; orphaned PCBs with nothing to send never time out, which would be a permanent wedge.
+  The trigger is not read (candidate: orphaned PCBs). First field line, 0.5.15, site 5 KP1
+  2026-12-12 10:42: "disconnected — it closed the connection; TCP last ACK from it 0 s ago,
+  last data 20 s ago, 1 segment(s) of ours unacknowledged, 11 retransmitted" while its CLI
+  kept sending every 5 s; back after 88 s with a reboot. (tcpinfo's "last ACK from it" is
+  Linux's `rcv_tstamp`, i.e. the last segment from it of any kind — read it as such.)
 - **The ~29-minute return is most likely lwIP giving up a stuck connection (~60 %).** The
   firmware's lwIP 1.4 runs with stock constants (12 retransmissions, 20 ms slow timer,
   initial RTO 3 s): a connection with one RTT sample is aborted after 767 × ~113 ticks ×
@@ -898,6 +1050,13 @@ Enable **"Audio zone function"** and set the slim-server IP = HA. Two ways:
   `….mp` twice, 404 in the log); the add-on never writes its options. Fix: ⋮ → Edit in YAML,
   save, reload the page.
 
+## Live test radio (since 2026-12-22)
+
+The owner has a LARA for tests (fw 3.7.001, no speaker; since 2026-12-23 its LINE OUT can be
+recorded by a sound card, `ton_zkouska.py` plays a test tone in place of Spotify and measures it). Tools, log and results: `LR3-AudioZone-sites/firmware/ziva-zkouska/`
+(`ziva_zkouska.py` = raw protocol pokes, `addon_zkouska.py` = this repo's `slimproto.py` +
+`lmscli.py` against the radio, `VYSLEDKY.md`). Audio zone → the PC's IP, CLI port 9090.
+
 ## Phase — on-device validation
 
 **Done (2026-07-27, against the real LARA):** CLI connection confirmed; `strm-s` parameters found
@@ -916,7 +1075,7 @@ idle-countdown flap above (76 `zone OFF` against 37 `zone ON` in one log) and tw
 minutes later. The flap is fixed; the underruns are not yet explained.
 
 **Left**
-1. `zone_volume` scale: we sent `audg` 30, the LARA reported 50 back over the CLI. Calibrate.
+1. ~~`zone_volume` scale~~ — solved in 0.6.0, see "Volume".
 2. The `STMu` underruns above — whether the flap caused them or CPU/network contention does.
 3. Whether every phone in a household actually sees a zone over mDNS. Unconfirmed at the
    1-radio install (its owner was away); at the 3-radio install it is proven indirectly —

@@ -8,6 +8,7 @@ precedence rule (a radio's own device beats the group) are the parts most likely
 by a refactor, and the hardest to notice on hardware.
 """
 import asyncio
+import logging
 import os
 import sys
 import tempfile
@@ -45,6 +46,9 @@ class FakeDev:
 
 def mk(cfg=None, radios=()):
     ctl = C.Controller(cfg or {})
+    # The station Stop before a zone (0.6.0) talks to a real address; tests that want it turn
+    # it on and replace `station_command`. Everywhere else a zone starts at once, as before.
+    ctl.stop_station_first = bool((cfg or {}).get("stop_station_first", False))
     ctl.slim = FakeSlim()
     for mac, name in radios:
         ctl.radios[mac] = {"rec": {"ip": "10.0.0.9", "name": name, "mac": mac}, "dev": FakeDev()}
@@ -83,7 +87,10 @@ async def run():
     events.clear(); active_mounts = {"all"}
     await ctl.tick()
     assert ("push", A, "all") in events and ("push", B, "all") in events, events
-    print("6) group device feeds every radio")
+    # 0.6.0 (owner's variant A): a zone plays at the radio's own volume — zone_volume sets
+    # only where the Spotify slider starts, nothing is sent to the radio when a zone starts.
+    assert not [e for e in events if e[0] == "vol"], events
+    print("6) group device feeds every radio, and leaves the radios' own volume alone")
 
     # Taking a radio out of the group now has to settle first (0.4.4), so one tick is not
     # enough: handing a session over lights both librespots up for a moment.
@@ -155,7 +162,13 @@ async def run():
     c = C.Controller({})
     # 64 KB @ 192 kbps — the only threshold ever validated on a real LARA.
     assert (c.buffer_kb, c.buffer_seconds, c.idle_timeout) == (64, 2.7, 60)
-    print("12) buffer seconds -> KB per bitrate; defaults 2.7 s / 60 s idle")
+    # 0.6.0: the radio never reads it, so it must not move rate_match's target either —
+    # above ~4.2 s @ 192 kbps it used to push the target towards a full buffer.
+    big = C.Controller({"bitrate": 192, "buffer_seconds": 8.0})
+    assert big.rate_target(131072) == c.rate_target(131072) == 131072 - C.RATE_HEADROOM, \
+        (big.rate_target(131072), c.rate_target(131072))
+    print("12) buffer seconds -> KB per bitrate; defaults 2.7 s / 60 s idle; it does not "
+          "move rate_match's target")
 
     # The flap that made music stop mid-album on a customer's three-radio install: a single
     # non-playing event (librespot reports end_of_track between two tracks) used to switch the
@@ -1346,5 +1359,321 @@ async def run():
     print("55) a broken stream_watch entry is reported and skipped, never fatal")
 
 
+
+# A radio's HELO starts a tick of its own, next to the one the main loop runs. Frames to a radio
+# leave 50 ms apart since 0.6.0; if sending ever waited for that gap, the second tick would run
+# while the first is half-way through a push and start the radio twice. So: the real server.
+async def no_double_push():
+    import slimproto as sp
+    sent = []
+
+    class W:
+        def get_extra_info(self, _k): return ("10.0.0.9", 3483)
+        def write(self, d): sent.append(chr(d[6]) if d[2:6] == b"strm" else d[2:6].decode())
+        async def drain(self): await asyncio.sleep(0)
+        def close(self): pass
+
+    ctl = C.Controller({})
+    ctl.stop_station_first = False      # this one is about the frames; C has its own tests below
+    ctl.slim = sp.SlimProtoServer("10.0.0.99", 8121)
+    ctl.slim.players[A] = sp.Player(A, 12, "ModelName=LARA,mp3", W())
+    ctl.radios[A] = {"rec": {"ip": "10.0.0.9", "name": "K", "mac": A}, "dev": FakeDev()}
+    ctl.build_zones()
+    mount = ctl.mount_for(A)
+    ctl.spotify_playing = lambda now: {mount}
+    await asyncio.gather(ctl.tick(), ctl.tick(), ctl.on_cli_command(A, "play"))
+    await asyncio.sleep(sp.FRAME_GAP * 6)
+    assert sent == ["q", "s"], sent
+
+
+
+# --- 0.6.0 review, B: a radio that says it plays but fetches nothing --------------------------
+class SilentP:
+    """A connected radio as restart_if_silent sees it."""
+    def __init__(self, mount, now):
+        self.mac, self.ip, self.name, self.current_mount, self.mode = A, "10.0.0.9", "LARA", mount, "play"
+        self.title = self.artist = ""
+        self.stat_seq = 1
+        self._rx_at = now - 40          # nothing fetched for 40 s
+        self.in_buf_at = now - 2        # but it still sends its STATs
+        self.flowed_at = now - 300
+
+
+async def silent_radio():
+    global active_mounts
+    ctl = mk(radios=[(A, "Koupelna")])
+    mine = ctl.mount_for(A)
+    reads = []
+    ctl.mount_source_read = lambda m: reads.pop(0) if reads else None
+    t0 = time.monotonic()           # a push stamps the cooldown with the real clock
+    p = SilentP(mine, t0)
+    ctl.slim.players[A] = p
+    ctl.target[A] = mine
+
+    async def look(now, value, stat_fresh=True):
+        reads.append(value)
+        if stat_fresh:
+            p.in_buf_at = now - 1           # its STATs keep coming
+        events.clear()
+        await ctl.restart_if_silent(A, mine, now)
+        return [e for e in events if e[0] == "push"]
+
+    # the source runs (its bytes grew between two looks >= 6 s apart): started once more
+    assert await look(t0, 1000) == []
+    assert await look(t0 + 3, 2000) == [], "one look per SOURCE_CHECK_SPAN"
+    reads.clear()
+    assert await look(t0 + 7, 9000) == [("push", A, mine)]
+    assert ctl.target[A] == mine
+    # still silent, the source still runs: NOT again until audio has flowed in between
+    p._rx_at = t0 + 7 - 40
+    for k in range(1, 10):
+        reads.clear()
+        assert await look(t0 + 7 + C.REPUSH_COOLDOWN + 7 * k, 9000 + 5000 * k) == [], k
+    # audio flowed, then it went silent again: one more start is allowed
+    now = t0 + 200
+    p.flowed_at, p._rx_at = now - 35, now - 35
+    reads.clear(); await look(now, 50_000)
+    reads.clear()
+    assert await look(now + 7, 60_000) == [("push", A, mine)]
+    print("57) a radio 'playing' with nothing fetched is started once more, and not again "
+          "until audio has flowed")
+
+    # the source is NOT running (its bytes stand still): nothing is sent
+    ctl = mk(radios=[(A, "Koupelna")])
+    ctl.mount_source_read = lambda m: reads.pop(0) if reads else None
+    p = SilentP(mine, t0); ctl.slim.players[A] = p; ctl.target[A] = mine
+    reads.clear()
+    assert await look(t0, 5000) == []
+    for k in range(1, 6):
+        reads.clear()
+        assert await look(t0 + 7 * k, 5000) == [], k
+    # no Icecast stats at all: nothing
+    reads.clear()
+    assert await look(t0 + 100, None) == [] and await look(t0 + 110, None) == []
+    # a radio that no longer sends STATs, or one that admits it stopped, is not this case
+    p.in_buf_at = t0 + 200 - C.RATE_FRESH - 1
+    reads.clear(); await look(t0 + 200, 1, stat_fresh=False); reads.clear()
+    assert await look(t0 + 207, 9, stat_fresh=False) == []
+    p.mode = "stop"
+    reads.clear(); await look(t0 + 300, 1); reads.clear()
+    assert await look(t0 + 307, 9) == []
+    print("58) ... but not when the source stands still, the stats are unreadable, the radio "
+          "has gone quiet or says it stopped")
+
+    # Review 0.6.0 (kolo 1): Icecast is read in a thread, and the world moves meanwhile. Whatever
+    # happened in that time — its stop button, a reconnect, another push — no start may follow.
+    def meanwhile(change):
+        ctl = mk(radios=[(A, "Koupelna")])
+        p = SilentP(mine, t0)
+        ctl.slim.players[A] = p
+        ctl.target[A] = mine
+        values = [1000, 9000]
+
+        def read(m):
+            v = values.pop(0)
+            if not values:
+                change(ctl, p)          # happens while the second look is in flight
+            return v
+        ctl.mount_source_read = read
+        return ctl, p
+
+    def zone_off(ctl, p): ctl.target[A] = None
+    def held(ctl, p): ctl._held[A] = mine
+    def reconnected(ctl, p): ctl.slim.players[A] = SilentP(mine, t0)
+    def stopped(ctl, p): p.mode = "stop"
+    def pushed(ctl, p): ctl._repushed_at[A] = t0 + 5
+
+    for change in (zone_off, held, reconnected, stopped, pushed):
+        ctl, p = meanwhile(change)
+        for now in (t0, t0 + 7):
+            p.in_buf_at = now - 1
+            events.clear()
+            await ctl.restart_if_silent(A, mine, now)
+        assert not [e for e in events if e[0] == "push"], (change.__name__, events)
+    # ...and with nothing happening meanwhile it does start (the same harness, as a control)
+    ctl, p = meanwhile(lambda ctl, p: None)
+    for now in (t0, t0 + 7):
+        p.in_buf_at = now - 1
+        events.clear()
+        await ctl.restart_if_silent(A, mine, now)
+    assert [e for e in events if e[0] == "push"] == [("push", A, mine)], events
+    print("58b) ... nor when, while Icecast was read, the zone was switched off, held by its "
+          "button, the radio reconnected, stopped, or was pushed by someone else")
+
+
+# --- 0.6.0 review, C: stop the radio's own station before its zone starts -------------------
+def station_ctl(answers, delay=0.0, radios=((A, "Koupelna"),)):
+    ctl = mk({"stop_station_first": True}, radios=list(radios))
+    calls = []
+
+    class Pl:
+        current_mount, mode, title, artist, stat_seq = None, "stop", "", "", 0
+
+    for mac, _ in radios:
+        ctl.slim.players[mac] = Pl()
+
+    async def command(ip, op):
+        calls.append(op)
+        if delay:
+            await asyncio.sleep(delay)
+        if op == C.STATION_STATUS:
+            return answers.get("status", (False, None))
+        return answers.get("stop", (True, bytes(6)))
+
+    ctl.station_command = command
+    ctl.spotify_playing = lambda now: set(active_mounts)
+    return ctl, calls
+
+
+def st(mode, play):
+    return (True, bytes([1, mode, 3, 40, 0, play]))
+
+
+async def station_stop():
+    global active_mounts
+    said = []
+
+    class Grab(logging.Handler):
+        def emit(self, r): said.append(r.getMessage())
+
+    g = Grab(); logging.getLogger().addHandler(g)
+    try:
+        for answer, stop_expected in ((st(0, 1), True), (st(0, 2), True), (st(0, 3), True),
+                                      (st(0, 0), False), (st(3, 1), False), (st(2, 1), False),
+                                      ((False, None), False), ((True, None), False)):
+            ctl, calls = station_ctl({"status": answer})
+            mine = ctl.mount_for(A)
+            active_mounts = {mine}
+            said.clear(); events.clear()
+            await ctl.tick()
+            assert A in ctl._starting and not [e for e in events if e[0] == "push"], events
+            await asyncio.gather(*list(ctl._start_tasks))
+            assert calls == ([C.STATION_STATUS, C.STATION_STOP] if stop_expected
+                             else [C.STATION_STATUS]), (answer, calls)
+            assert ("push", A, mine) in events and ctl.target[A] == mine, (answer, events)
+            stopped_lines = [x for x in said if "playing its own station" in x]
+            assert len(stopped_lines) == (1 if stop_expected else 0), (answer, said)
+        print("59) the station is stopped first only when the radio is playing one "
+              "(asked first; one log line only when Stop was sent); the zone starts either way")
+
+        # only on a real switch-on: not on a mount change, not on a recovery restart
+        ctl, calls = station_ctl({"status": st(0, 1)})
+        mine = ctl.mount_for(A)
+        ctl.target[A] = "all"
+        events.clear(); await ctl.route(A, mine)
+        assert calls == [] and ("push", A, mine) in events, (calls, events)
+        ctl.target.pop(A); events.clear()
+        await ctl.route(A, mine, fresh=False)
+        assert calls == [] and ("push", A, mine) in events, (calls, events)
+        # nor with the option off
+        ctl, calls = station_ctl({"status": st(0, 1)})
+        ctl.stop_station_first = False
+        events.clear(); await ctl.route(A, mine)
+        assert calls == [] and ("push", A, mine) in events, (calls, events)
+        print("60) ... only when a zone really switches on, and never with the option off")
+
+        # never holds up the loop or the other radios of a group: they are asked together
+        ctl, calls = station_ctl({"status": st(0, 1)}, delay=0.2,
+                                 radios=((A, "Koupelna"), (B, "Obývák")))
+        active_mounts = {"all"}
+        events.clear()
+        t = time.perf_counter(); await ctl.tick(); took = time.perf_counter() - t
+        assert took < 0.1, f"the tick waited {took:.2f} s for the radios' answers"
+        await ctl.tick()                         # a second tick while they are starting
+        t = time.perf_counter(); await asyncio.gather(*list(ctl._start_tasks))
+        both = time.perf_counter() - t
+        # each radio: status 0.2 + Stop 0.2 + settle 0.3 s; one after the other would be 1.4 s
+        assert both < 1.1, f"the two radios were not stopped together ({both:.2f} s)"
+        pushes = [e for e in events if e[0] == "push"]
+        assert sorted(pushes) == sorted([("push", A, "all"), ("push", B, "all")]), pushes
+        print("61) the tick never waits for it; a group's radios are asked together, each "
+              "started once")
+
+        # The radio does not answer our Stop with a `stop` of its own (live radio: 73 cycles,
+        # 293 commands — that comes only when its source goes from the zone to a station), so
+        # nothing guards against one: the stop button on the radio keeps working in the zone,
+        # right after a start with a station Stop too.
+        ended = []
+        ctl, calls = station_ctl({"status": st(0, 1)})
+        ctl.end_spotify_session = lambda m: ended.append(m) or 1
+        mine = ctl.mount_for(A)
+        active_mounts = {mine}
+        events.clear(); await ctl.tick()
+        await asyncio.gather(*list(ctl._start_tasks))
+        assert calls == [C.STATION_STATUS, C.STATION_STOP] and ctl.target.get(A) == mine, calls
+        await ctl.on_cli_command(A, "stop")          # its stop button, a moment later
+        assert ctl.target.get(A) is None and ("stop", A) in events, events
+        assert A in ctl._held and ended == [mine], (ctl._held, ended)
+        # ... and after a plain start (strm-q + strm-s, no station to stop): 1-5 s later the
+        # sound has just come on (~3.6 s), which is exactly when people press Stop.
+        ctl, calls = station_ctl({"status": st(3, 0)})
+        mine = ctl.mount_for(A)
+        events.clear(); await ctl.tick()
+        await asyncio.gather(*list(ctl._start_tasks))
+        assert ctl.target.get(A) == mine and calls == [C.STATION_STATUS], (ctl.target, calls)
+        await asyncio.sleep(1.0)
+        await ctl.on_cli_command(A, "stop")
+        assert ctl.target.get(A) is None and ("stop", A) in events, events
+        print("62) the radio's stop button still switches the zone off (and ends Spotify on the "
+              "last radio), right after a start — with or without a station stopped first")
+    finally:
+        logging.getLogger().removeHandler(g)
+        active_mounts = set()
+
+
+# the wire: exactly FF FB FB CC <op> 00, one connection per command, nothing else ever
+async def station_wire():
+    got = []
+
+    async def radio(reader, writer):
+        data = await reader.read(64)
+        got.append(data)
+        writer.write(bytes([1, 0, 3, 40, 0, 1]))     # "playing a station"
+        await writer.drain()
+        writer.close()
+
+    srv = await asyncio.start_server(radio, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    real = C.LARA_CTRL_PORT
+    C.LARA_CTRL_PORT = port
+    try:
+        ctl = mk(radios=[(A, "Koupelna")])
+        ctl.radios[A]["rec"]["ip"] = "127.0.0.1"
+        assert await ctl.stop_station_if_playing(A) is True
+        assert got == [bytes.fromhex("fffbfbcc0000"), bytes.fromhex("fffbfbcc0400")], got
+        for op in (0x03, 0x0A, 0x0C, 0x0E, 0xFE):
+            try:
+                await ctl.station_command("127.0.0.1", op)
+                raise AssertionError(f"command {op:#x} was sent")
+            except ValueError:
+                pass
+        assert len(got) == 2
+    finally:
+        C.LARA_CTRL_PORT = real
+        srv.close()
+    # a radio that takes the connection but never answers costs at most STATION_TIMEOUT more
+    async def mute(reader, writer):
+        await asyncio.sleep(5)
+
+    srv = await asyncio.start_server(mute, "127.0.0.1", 0)
+    C.LARA_CTRL_PORT = srv.sockets[0].getsockname()[1]
+    try:
+        ctl = mk(radios=[(A, "Koupelna")])
+        ctl.radios[A]["rec"]["ip"] = "127.0.0.1"
+        t = time.perf_counter()
+        assert await ctl.stop_station_if_playing(A) is False
+        assert time.perf_counter() - t < 2 * C.STATION_TIMEOUT + 0.2
+    finally:
+        C.LARA_CTRL_PORT = real
+        srv.close()
+    print("63) on the wire: FF FB FB CC 00 00 (status), FF FB FB CC 04 00 (Stop), one connection "
+          "each; any other command refused; a silent radio costs well under a second")
+
+
 asyncio.run(run())
+asyncio.run(no_double_push())
+print("56) two ticks at once start a radio once")
+asyncio.run(silent_radio())
+asyncio.run(station_stop())
+asyncio.run(station_wire())
 print("\nALL OK")

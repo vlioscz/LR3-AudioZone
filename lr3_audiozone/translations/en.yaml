@@ -90,17 +90,14 @@ configuration:
   zone_volume:
     name: Starting volume (%)
     description: >-
-      Where the volume slider in the Spotify app starts for each zone. 0 leaves it at full. This
-      is the only volume that does anything: on firmware 3.7.001 the radio ignores volume sent
-      over the network, and its own buttons only mute and unmute while a zone is playing.
+      Where the volume slider in the Spotify app starts for each zone. 0 leaves it at full. The
+      add-on does not change the radio's own volume - that is set with the buttons on the radio
+      and is shared by its stations and the audio zone.
   buffer_seconds:
-    name: How long LARA buffers before it starts (s)
+    name: How long LARA buffers before it starts (s) - no effect
     description: >-
-      How much audio the radio collects before the first sound comes out, so it is also how long
-      you wait after pressing play. Above about 2.6 it makes no difference at all: the radios
-      start playing at about 60 KB however long they are told to wait (every session at two
-      sites set to 4.0 started there). It does not cure music that cuts out either - the radio
-      fills its own buffer further once it is playing.
+      No effect: the radios (firmware 3.7.001) start playing at 64 KB whatever they are told.
+      Kept only so that saved settings stay valid.
   idle_timeout:
     name: Seconds of silence before the radio leaves the zone
     description: >-
@@ -118,13 +115,22 @@ configuration:
   park_on_zone_off:
     name: Return the radio to its station list (port 61695)
     description: >-
-      OFF (recommended): when the music stops, the add-on only stops and mutes the stream over
+      OFF (recommended): when the music stops, the add-on only stops the stream over
       SlimProto. The radio keeps showing the audio zone until somebody touches it - untidy, but
       nothing is written to the radio's configuration port. ON: the add-on additionally switches
       the source back to the station list over port 61695, which needs the LARA username and
       password. That switch is the one thing this add-on does that no Logitech server does, and
       it appeared in the sequence before two radios at a customer's site locked up hard enough
       to need the mains pulled. Leave it off unless you know your radios cope.
+  stop_station_first:
+    name: Stop the radio's own station before Spotify starts (port 61695)
+    description: >-
+      ON (recommended): when Spotify starts on a radio that is playing one of its own internet
+      stations, the add-on first asks it what it is doing and, only then, sends it Stop - two
+      short commands on port 61695, no password, nothing else. Replacing a playing station
+      without a stop costs this firmware a little memory each time; after roughly 10 to 30 such
+      switches the radio stops receiving until it restarts. It never delays the start by more
+      than about a second. OFF: the zone starts straight over the station, as before 0.6.0.
   cli_port:
     name: LMS CLI port
     description: >-
